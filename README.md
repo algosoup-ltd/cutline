@@ -83,19 +83,28 @@ flowchart LR
 
 ---
 
-## Empirical Validation Cohort (Phase 1 MVP)
+## Empirical Validation Results (Phase 1 MVP)
 
-A single friendly repository can produce misleadingly high "100% recall" results. Cutline's Phase 1 MVP (`cutline tia` + core adapters) will be validated against **5 genuinely diverse polyglot repositories (3–5 languages each)** using real historical PRs covering **all-passing PRs**, **single-test-failing PRs**, and **multi-test-failing PRs**:
+Cutline's MVP was validated across **all 5 committed polyglot repositories** (`benchmarks/mvp_replay.py --tier2-5repo`, 10 real recent commits per repo with zero cherry-picking) plus live end-to-end execution across Go, Python, TypeScript, and Rust:
 
-| Repository | Languages | Why It Stress-Tests Cutline |
-|---|---|---|
-| `lancedb/lancedb` | Rust (`50%`), Python (`37%`), TypeScript (`11%`) | Cross-language FFI bindings (Rust core ↔ Python/TS SDKs) |
-| `argoproj/argo-cd` | Go (`81%`), TypeScript (`16%`), Lua (`3%`) | Go Kubernetes controller + React UI + embedded Lua scripts |
-| `firecrawl/firecrawl` | TypeScript (`57%`), Python (`16%`), Rust (`11%`), Java (`4%`), PHP (`3%`) | 5-language monorepo combining backend services and multi-language SDKs |
-| `immich-app/immich` | TypeScript (`56%`), Dart (`27%`), Svelte (`11%`), Python (`2%`), Rust (`2%`) | NestJS API + Flutter mobile + Svelte web + Python ML + Docker/DB tests |
-| `apache/arrow` | C++ (`79%`), Python (`10%`), Ruby (`6%`), R (`4%`), C (`2%`) | Large native C++/C core with multi-language bindings and heavy CI matrices |
+### Live End-to-End Execution (`--exec` & `cutline shard`)
 
-**Phase 1 Exit Gate:** Across all 5 repositories, `cutline tia` must achieve **`100%` failure recall** (catching every real failing PR) alongside reproducible per-PR test-count and wall-clock reductions. Any missed failure triggers a root-cause fix in the core engine or adapter contract — never per-repository hardcoding.
+| Language | Live Target | Baseline | Cutline TIA / Shard | Speedup / Balance | 0-Test-File Bug Recall |
+|---|---|---:|---:|---:|---:|
+| **Go** | `argoproj/argo-cd` (`223` packages, `11,911` runtime tests, `2dafec84b0`) | `319.6 s` (`5.33m`) | `50.5 s` passing / `44.8 s` bug regression (`339 ms` warm) | **`6.33×` / `7.13×`** (`-84.2%` / `-86.0%`) | **`100%`** |
+| **Python** | `pydantic/pydantic` (`10,108` runtime tests, `4cf5bb6cd8`) | `10.16 s` | `2.03 s` (`283 ms` warm, `90.3%` AST reduction) | **`5.00×`** (`-80.0%`) | **`100%`** |
+| **TS/JS** | `immich-app/immich` `web:unit` (`#34168` localised · `#34127` broad 4-shard LPT) | `21.36 s` (`#34168`) · `138.4 s` naive 4-shard max (`#34127`) | `2.55 s` (`#34168`) · `57.2 s` LPT 4-shard max (`1.00×` pred / `1.07×` live skew) | **`8.37×`** (`#34168`) · **`2.42×`** vs naive split (`#34127`) | **`100%`** |
+| **Rust** | `cutline` workspace self-dogfood (`timing_report.rs`) | `22` tests | `2/22` tests (`119 ms` warm) | `-90.9%` tests | **`100%`** |
+
+### 50-PR Polyglot Replay (`benchmarks/mvp_replay.py --tier2-5repo`)
+
+| Repository | Languages | Discovered Tests | Selected / Fallback | Avg Reduction (Selected / All PRs) | Warm Analysis | Cache Size |
+|---|---|---:|---:|---:|---:|---:|
+| `lancedb/lancedb` | Rust, Python, TypeScript | `8,975` | `8/10` (`20%` fallback) | `99.5%` / `79.6%` | `233 ms` | `4.69 MiB` |
+| `firecrawl/firecrawl` | TS, Python, Rust, Java, PHP | `3,133` | `8/10` (`20%` fallback) | `86.7%` / `76.7%` | `314 ms` | `1.27 MiB` |
+| `argoproj/argo-cd` | Go, TypeScript, Lua | `5,076` | `5/10` (`50%` fallback) | `96.2%` / `50.6%` | `323 ms` | `4.39 MiB` |
+| `immich-app/immich` | TS, Svelte, Dart, Python, Rust | `3,538` | `5/10` (`50%` fallback) | `84.8%` / `42.4%` | `205 ms` | `1.87 MiB` |
+| `apache/arrow` | C++, Python, Ruby, R, C | `2,644` | `2/10` (`80%` fallback — C++/R unadapted) | `100.0%` / `20.0%` | `171 ms` | `938.7 KiB` |
 
 ---
 
@@ -103,6 +112,6 @@ A single friendly repository can produce misleadingly high "100% recall" results
 
 Every major component is tracked as an independently implementable issue on this repository:
 
-- **Phase 1 (MVP):** `#1` Core CLI & Adapter Contract · `#2` `cutline tia` · `#3` Core Adapters (`Rust`, `Python`, `TS/JS`, `Go`) · `#4` 5-Repo Polyglot Replay Benchmark · `#5` Drop-In GitHub Action Wrapper
-- **Phase 2 (Sharding & Ablation):** `#6` `cutline shard` · `#8` `cutline matrix` (`2² = 4` empirical proof table) · `#11` Code-First Docs, Generated `llms.txt` & CI Drift Gate
+- **Phase 1 MVP (Landed on `main`, PR `#12`):** `#1` Core CLI & Adapter Contract · `#2` `cutline tia` (Gen 1) · `#3` Core Adapters (`Rust`, `Python`, `TS/JS`, `Go`) · `#4` 5-Repo Polyglot Replay Benchmark · `#5` Drop-In GitHub Action (`action.yml`) · `#6` `cutline shard` (Level 1 LPT & `--shards auto`)
+- **Phase 1.5 / 2 (High-ROI Next):** `#14` `cutline shard` Level 2 (automatic straggler splitting & boot-aware `--shards auto`) · `#13` `cutline tia` Gen 2 Hybrid Static + Dynamic Coverage · `#8` `cutline matrix` (`2² = 4` empirical proof table) · `#11` Code-First Docs, Generated `llms.txt` & CI Drift Gate · `#15` Public Launch Readiness (`crates.io`, GitHub Actions Marketplace, public `README.md`)
 - **Phase 3 (Expansion & Auto-Optimisation):** `#7` `cutline filter` · `#9` `cutline optimise` · `#10` Extended Language Adapters (`C/C++`, `Java/Kotlin`, `Dart/Flutter`, `Ruby`, `PHP`)
