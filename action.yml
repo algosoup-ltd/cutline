@@ -1,0 +1,198 @@
+name: "Cutline CI Accelerator"
+description: "Drop-in, zero-server Test Impact Analysis and timing-aware LPT sharding inside GitHub Actions."
+author: "Algosoup"
+
+inputs:
+  mode:
+    description: "Acceleration mode: 'tia', 'shard', or 'tia+shard'."
+    required: false
+    default: "tia"
+  base:
+    description: "Base git revision for TIA diff (defaults to PR base SHA or HEAD~1)."
+    required: false
+    default: ""
+  head:
+    description: "Head git revision for TIA diff (default: HEAD)."
+    required: false
+    default: "HEAD"
+  package:
+    description: "Optional package or workspace directory prefix filter."
+    required: false
+    default: ""
+  shards:
+    description: "Fixed shard count (e.g. '4') or 'auto' for dynamic timing-based sizing."
+    required: false
+    default: "auto"
+  target_seconds:
+    description: "Target wall-clock seconds per shard when shards='auto'."
+    required: false
+    default: "180"
+  max_shards:
+    description: "Maximum shards when shards='auto'."
+    required: false
+    default: "8"
+  shard_index:
+    description: "1-based shard index to execute when running inside a matrix job."
+    required: false
+    default: ""
+  exec:
+    description: "Execute selected tests directly via detected language runners ('true' or 'false')."
+    required: false
+    default: "false"
+  shadow:
+    description: "Audit mode: compute TIA selection and log summary while still running full suite."
+    required: false
+    default: "false"
+  summary:
+    description: "Write Markdown summary to $GITHUB_STEP_SUMMARY ('true' or 'false')."
+    required: false
+    default: "true"
+  version:
+    description: "Cutline release tag to download (e.g. 'v0.1.0'). Ignored if binary_path is set."
+    required: false
+    default: "latest"
+  binary_path:
+    description: "Path to a prebuilt cutline binary (skips release download; ideal for CI self-testing)."
+    required: false
+    default: ""
+
+outputs:
+  mode:
+    description: "Selection mode emitted by cutline tia ('selected', 'package_fallback', 'full_fallback')."
+    value: ${{ steps.run_cutline.outputs.mode }}
+  selected_tests:
+    description: "Number of tests selected to run."
+    value: ${{ steps.run_cutline.outputs.selected_tests }}
+  total_tests:
+    description: "Total discovered tests across active workspaces."
+    value: ${{ steps.run_cutline.outputs.total_tests }}
+  reduction_pct:
+    description: "Percentage of tests skipped by TIA."
+    value: ${{ steps.run_cutline.outputs.reduction_pct }}
+  matrix:
+    description: "GitHub Actions strategy.matrix JSON produced by cutline shard."
+    value: ${{ steps.run_cutline.outputs.matrix }}
+  plan_path:
+    description: "Path to saved SelectionPlan JSON file (.cutline/selection-plan.json)."
+    value: ${{ steps.run_cutline.outputs.plan_path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Restore Cutline binary state cache
+      uses: actions/cache@v4
+      with:
+        path: .cutline
+        key: cutline-${{ runner.os }}-${{ github.ref_name }}-${{ github.sha }}
+        restore-keys: |
+          cutline-${{ runner.os }}-${{ github.ref_name }}-
+          cutline-${{ runner.os }}-main-
+          cutline-${{ runner.os }}-
+
+    - name: Resolve Cutline binary
+      id: resolve_bin
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [[ -n "${{ inputs.binary_path }}" ]]; then
+          echo "bin=${{ inputs.binary_path }}" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        OS="$(uname -s)"
+        ARCH="$(uname -m)"
+        case "${OS}-${ARCH}" in
+          Linux-x86_64)   TARGET="x86_64-unknown-linux-gnu" ;;
+          Darwin-arm64)   TARGET="aarch64-apple-darwin" ;;
+          MINGW*-x86_64|MSYS*-x86_64|CYGWIN*-x86_64) TARGET="x86_64-pc-windows-msvc" ;;
+          *) echo "Unsupported platform: ${OS}-${ARCH}" >&2; exit 1 ;;
+        esac
+        BIN_DIR="${RUNNER_TEMP}/cutline-bin"
+        mkdir -p "${BIN_DIR}"
+        TAG="${{ inputs.version }}"
+        if [[ "${TAG}" == "latest" ]]; then
+          URL="https://github.com/algosoup-ltd/cutline/releases/latest/download/cutline-${TARGET}.tar.gz"
+        else
+          URL="https://github.com/algosoup-ltd/cutline/releases/download/${TAG}/cutline-${TARGET}.tar.gz"
+        fi
+        curl -fsSL "${URL}" | tar -xz -C "${BIN_DIR}"
+        chmod +x "${BIN_DIR}/cutline"
+        echo "bin=${BIN_DIR}/cutline" >> "$GITHUB_OUTPUT"
+
+    - name: Run Cutline
+      id: run_cutline
+      shell: bash
+      run: |
+        set -euo pipefail
+        BIN="${{ steps.resolve_bin.outputs.bin }}"
+        mkdir -p .cutline
+
+        if [[ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" == "true" ]]; then
+          echo "::warning::Shallow git clone detected. Set actions/checkout fetch-depth: 0 for accurate TIA; Cutline will fail closed if merge-base is unreachable."
+        fi
+
+        BASE="${{ inputs.base }}"
+        if [[ -z "${BASE}" ]]; then
+          if [[ -n "${{ github.event.pull_request.base.sha }}" ]]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+          else
+            BASE="HEAD~1"
+          fi
+        fi
+
+        PKG_ARGS=()
+        if [[ -n "${{ inputs.package }}" ]]; then
+          PKG_ARGS=(--package "${{ inputs.package }}")
+        fi
+
+        SUMMARY_ARGS=()
+        if [[ "${{ inputs.summary }}" == "true" ]]; then
+          SUMMARY_ARGS=(--summary)
+        fi
+
+        PLAN_PATH=".cutline/selection-plan.json"
+        MODE="${{ inputs.mode }}"
+
+        if [[ "${MODE}" == "tia" || "${MODE}" == "tia+shard" ]]; then
+          TIA_CMD=("${BIN}" tia --base "${BASE}" --head "${{ inputs.head }}" --json "${PKG_ARGS[@]}" "${SUMMARY_ARGS[@]}")
+          if [[ "${MODE}" == "tia" && "${{ inputs.exec }}" == "true" ]]; then
+            TIA_CMD+=(--exec)
+          fi
+          if [[ "${{ inputs.shadow }}" == "true" ]]; then
+            TIA_CMD+=(--shadow)
+          fi
+          "${TIA_CMD[@]}" > "${PLAN_PATH}"
+
+          python3 - "${PLAN_PATH}" >> "$GITHUB_OUTPUT" <<'PY'
+        import json, sys
+        plan = json.load(open(sys.argv[1]))
+        print(f"mode={plan['mode']}")
+        print(f"selected_tests={len(plan['selected_tests'])}")
+        print(f"total_tests={plan['total_discovered_tests']}")
+        print(f"reduction_pct={plan['reduction_pct']}")
+        print(f"plan_path={sys.argv[1]}")
+        PY
+        fi
+
+        if [[ "${MODE}" == "shard" || "${MODE}" == "tia+shard" ]]; then
+          SHARD_CMD=(
+            "${BIN}" shard
+            --shards "${{ inputs.shards }}"
+            --target-seconds "${{ inputs.target_seconds }}"
+            --max-shards "${{ inputs.max_shards }}"
+            "${PKG_ARGS[@]}"
+            "${SUMMARY_ARGS[@]}"
+          )
+          if [[ "${MODE}" == "tia+shard" ]]; then
+            SHARD_CMD+=(--from-plan "${PLAN_PATH}")
+          fi
+          if [[ -n "${{ inputs.shard_index }}" ]]; then
+            SHARD_CMD+=(--index "${{ inputs.shard_index }}")
+          fi
+          if [[ "${{ inputs.exec }}" == "true" ]]; then
+            SHARD_CMD+=(--exec)
+            "${SHARD_CMD[@]}"
+          else
+            MATRIX_JSON="$("${SHARD_CMD[@]}" --matrix)"
+            echo "matrix=${MATRIX_JSON}" >> "$GITHUB_OUTPUT"
+          fi
+        fi

@@ -1,0 +1,66 @@
+name: MVP Heavy-Suite Benchmark (Live ubuntu-latest)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Benchmark target ('argo-cd', 'immich-server', or 'all')"
+        required: false
+        default: "argo-cd"
+
+permissions:
+  contents: read
+
+jobs:
+  build-cutline:
+    name: Build Cutline Release Binary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p cutline-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cutline-linux-bin
+          path: target/release/cutline
+
+  bench-argo-cd:
+    name: Live Go Heavy Suite (argoproj/argo-cd)
+    needs: build-cutline
+    if: inputs.target == 'argo-cd' || inputs.target == 'all'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: cutline-linux-bin
+          path: .
+      - run: chmod +x ./cutline
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Run live argoproj/argo-cd baseline vs Cutline TIA benchmark
+        run: |
+          python3 benchmarks/mvp_replay.py --cutline-bin ./cutline --live-argo-cd --summary-out "$GITHUB_STEP_SUMMARY"
+
+  bench-immich-server:
+    name: Live TS Heavy Suite (immich-app/immich server)
+    needs: build-cutline
+    if: inputs.target == 'immich-server' || inputs.target == 'all'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: cutline-linux-bin
+          path: .
+      - run: chmod +x ./cutline
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: sudo apt-get update && sudo apt-get install -y libvips-dev
+      - run: corepack enable && corepack prepare pnpm@latest --activate
+      - name: Run live immich server baseline vs Cutline TIA benchmark
+        run: |
+          python3 benchmarks/mvp_replay.py --cutline-bin ./cutline --live-immich-server --summary-out "$GITHUB_STEP_SUMMARY"
