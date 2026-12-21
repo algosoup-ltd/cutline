@@ -1,0 +1,127 @@
+pub mod cargo_command_builder;
+pub mod cargo_workspace;
+pub mod rust_ast_extractor;
+pub mod rust_safety_rules;
+
+use crate::cargo_command_builder::build_cargo_test_commands;
+use crate::cargo_workspace::detect_cargo_workspaces;
+use crate::rust_ast_extractor::extract_rust_fragment;
+use cutline_core::adapter_contract::{AdapterError, AdapterMatch, ExecSpec, LanguageAdapter};
+use cutline_core::cutline_config::CutlineConfig;
+use cutline_core::graph_ir::{FileFragment, TestUnit};
+use cutline_core::identifiers::RepoRelPath;
+use std::path::Path;
+
+pub struct RustAdapter;
+
+impl LanguageAdapter for RustAdapter {
+    fn id(&self) -> &'static str {
+        "rust"
+    }
+
+    fn detect(&self, repo_root: &Path) -> Result<Vec<AdapterMatch>, AdapterError> {
+        detect_cargo_workspaces(repo_root)
+    }
+
+    fn owns_file(&self, path: &RepoRelPath) -> bool {
+        path.extension() == Some("rs") || path.file_name() == Some("Cargo.toml")
+    }
+
+    fn extract_fragment(
+        &self,
+        repo_root: &Path,
+        workspace: &AdapterMatch,
+        path: &RepoRelPath,
+        source: &[u8],
+    ) -> Result<FileFragment, AdapterError> {
+        extract_rust_fragment(repo_root, workspace, path, source)
+    }
+
+    fn build_run_command(
+        &self,
+        workspace: &AdapterMatch,
+        selected_tests: &[TestUnit],
+        all_workspace_tests: &[TestUnit],
+        run_all: bool,
+        config: &CutlineConfig,
+    ) -> Result<Vec<ExecSpec>, AdapterError> {
+        build_cargo_test_commands(
+            workspace,
+            selected_tests,
+            all_workspace_tests,
+            run_all,
+            config,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cutline_core::identifiers::PackageId;
+    use std::collections::BTreeMap;
+    use tempfile::tempdir;
+
+    #[test]
+    fn extracts_same_file_symbols_and_ignores_comments() {
+        let dir = tempdir().unwrap();
+        let ws = AdapterMatch {
+            adapter_id: "rust".to_owned(),
+            workspace_root: RepoRelPath::repo_root_marker(),
+            package_id: PackageId::new("math"),
+            runner: "cargo-test".to_owned(),
+            metadata: BTreeMap::new(),
+        };
+        let path = RepoRelPath::parse("src/lib.rs").unwrap();
+        let src_v1 = br#"
+fn square(x: i32) -> i32 { x * x }
+fn sqrt_int(x: i32) -> i32 { x / 2 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_square() { assert_eq!(square(3), 9); }
+    #[test]
+    fn test_sqrt() { assert_eq!(sqrt_int(4), 2); }
+}
+"#;
+        let src_comment = br#"
+// Added doc comment
+fn square(x: i32) -> i32 {
+    /* inline comment */
+    x * x
+}
+fn sqrt_int(x: i32) -> i32 { x / 2 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_square() { assert_eq!(square(3), 9); }
+    #[test]
+    fn test_sqrt() { assert_eq!(sqrt_int(4), 2); }
+}
+"#;
+        let adapter = RustAdapter;
+        let f1 = adapter
+            .extract_fragment(dir.path(), &ws, &path, src_v1)
+            .unwrap();
+        let f2 = adapter
+            .extract_fragment(dir.path(), &ws, &path, src_comment)
+            .unwrap();
+        assert_eq!(f1.tests.len(), 2);
+        assert_eq!(f1.symbols.len(), 4);
+        assert_eq!(f1.symbols[0].ast_body_hash, f2.symbols[0].ast_body_hash);
+        assert_eq!(f1.top_level_hash, f2.top_level_hash);
+        assert!(f1.symbol_refs.iter().any(|r| {
+            r.target_name == "square"
+                && r.from_symbol
+                    .as_ref()
+                    .unwrap()
+                    .as_str()
+                    .contains("test_square")
+        }));
+        assert!(f1.imports.is_empty());
+    }
+}

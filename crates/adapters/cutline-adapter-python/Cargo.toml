@@ -1,0 +1,19 @@
+[package]
+name = "cutline-adapter-python"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cutline-core = { path = "../../cutline-core" }
+ignore.workspace = true
+toml.workspace = true
+tree-sitter.workspace = true
+tree-sitter-python.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

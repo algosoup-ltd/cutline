@@ -1,0 +1,18 @@
+[package]
+name = "cutline-adapter-go"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cutline-core = { path = "../../cutline-core" }
+ignore.workspace = true
+tree-sitter.workspace = true
+tree-sitter-go.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

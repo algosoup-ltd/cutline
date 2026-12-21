@@ -1,0 +1,149 @@
+pub mod pytest_command_builder;
+pub mod python_ast_extractor;
+pub mod python_import_resolver;
+pub mod python_safety_rules;
+pub mod python_workspace;
+
+use crate::pytest_command_builder::build_pytest_commands;
+use crate::python_ast_extractor::extract_python_fragment;
+use crate::python_workspace::detect_python_workspaces;
+use cutline_core::adapter_contract::{AdapterError, AdapterMatch, ExecSpec, LanguageAdapter};
+use cutline_core::cutline_config::CutlineConfig;
+use cutline_core::graph_ir::{FileFragment, TestUnit};
+use cutline_core::identifiers::RepoRelPath;
+use std::path::Path;
+
+pub struct PythonAdapter;
+
+impl LanguageAdapter for PythonAdapter {
+    fn id(&self) -> &'static str {
+        "python"
+    }
+
+    fn detect(&self, repo_root: &Path) -> Result<Vec<AdapterMatch>, AdapterError> {
+        detect_python_workspaces(repo_root)
+    }
+
+    fn owns_file(&self, path: &RepoRelPath) -> bool {
+        let name = path.file_name().unwrap_or("");
+        path.extension() == Some("py")
+            || matches!(
+                name,
+                "pyproject.toml"
+                    | "pytest.ini"
+                    | "setup.cfg"
+                    | "setup.py"
+                    | "tox.ini"
+                    | "uv.lock"
+                    | "poetry.lock"
+                    | "Pipfile.lock"
+            )
+            || (name.starts_with("requirements") && name.ends_with(".txt"))
+    }
+
+    fn extract_fragment(
+        &self,
+        repo_root: &Path,
+        workspace: &AdapterMatch,
+        path: &RepoRelPath,
+        source: &[u8],
+    ) -> Result<FileFragment, AdapterError> {
+        extract_python_fragment(repo_root, workspace, path, source)
+    }
+
+    fn build_run_command(
+        &self,
+        workspace: &AdapterMatch,
+        selected_tests: &[TestUnit],
+        all_workspace_tests: &[TestUnit],
+        run_all: bool,
+        config: &CutlineConfig,
+    ) -> Result<Vec<ExecSpec>, AdapterError> {
+        build_pytest_commands(
+            workspace,
+            selected_tests,
+            all_workspace_tests,
+            run_all,
+            config,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cutline_core::graph_ir::SafetyTrigger;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn resolves_python_packages_init_barrel_and_conftest_safety() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src/app")).unwrap();
+        fs::create_dir_all(dir.path().join("tests/sub")).unwrap();
+        fs::write(
+            dir.path().join("pyproject.toml"),
+            "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/app/__init__.py"),
+            "from .math_ops import square, cube\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/app/math_ops.py"),
+            "def square(x):\n    return x * x\n\ndef cube(x):\n    return x * x * x\n",
+        )
+        .unwrap();
+        let test_src = b"from app import square\n\ndef test_square():\n    assert square(3) == 9\n";
+        fs::write(dir.path().join("tests/sub/test_math.py"), test_src).unwrap();
+        let conftest_src =
+            b"import pytest\n\n@pytest.fixture(autouse=True)\ndef env():\n    return 1\n";
+        fs::write(dir.path().join("tests/sub/conftest.py"), conftest_src).unwrap();
+
+        let adapter = PythonAdapter;
+        let matches = adapter.detect(dir.path()).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].package_id.as_str(), "py:demo");
+
+        let init_path = RepoRelPath::parse("src/app/__init__.py").unwrap();
+        let init_frag = adapter
+            .extract_fragment(
+                dir.path(),
+                &matches[0],
+                &init_path,
+                b"from .math_ops import square, cube\n",
+            )
+            .unwrap();
+        assert_eq!(init_frag.imports.len(), 1);
+        assert!(init_frag.imports[0].is_reexport);
+        assert_eq!(
+            init_frag.imports[0].target_path.as_ref().unwrap().as_str(),
+            "src/app/math_ops.py"
+        );
+
+        let test_path = RepoRelPath::parse("tests/sub/test_math.py").unwrap();
+        let test_frag = adapter
+            .extract_fragment(dir.path(), &matches[0], &test_path, test_src)
+            .unwrap();
+        assert_eq!(test_frag.tests.len(), 1);
+        assert_eq!(
+            test_frag.tests[0].filter_token,
+            "tests/sub/test_math.py::test_square"
+        );
+        assert_eq!(
+            test_frag.imports[0].target_path.as_ref().unwrap().as_str(),
+            "src/app/__init__.py"
+        );
+
+        let conftest_path = RepoRelPath::parse("tests/sub/conftest.py").unwrap();
+        let conftest_frag = adapter
+            .extract_fragment(dir.path(), &matches[0], &conftest_path, conftest_src)
+            .unwrap();
+        assert!(matches!(
+            conftest_frag.safety_triggers.first(),
+            Some(SafetyTrigger::DirectoryInvalidation { directory, .. }) if directory.as_str() == "tests/sub"
+        ));
+    }
+}

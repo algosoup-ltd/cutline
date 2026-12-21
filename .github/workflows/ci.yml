@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify Workspace (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Clippy lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Unit & integration tests
+        run: cargo test --workspace
+
+      - name: Architecture DAG check
+        run: |
+          for core_mod in cutline-tia cutline-shard; do
+            if cargo tree -p "$core_mod" --edges normal | grep -E "tree-sitter|cutline-adapter-"; then
+              echo "ERROR: $core_mod must never depend on grammars or adapters"
+              exit 1
+            fi
+          done
+          for crate in cutline-adapter-rust cutline-adapter-ts cutline-adapter-python cutline-adapter-go cutline-adapter-generic; do
+            if cargo tree -p "$crate" --edges normal | grep -E "cutline-tia|cutline-shard|cutline-cli"; then
+              echo "ERROR: $crate must depend only on cutline-core"
+              exit 1
+            fi
+          done
+
+      - name: Build release binary
+        run: cargo build --release -p cutline-cli
+
+      - name: Dogfood Cutline Action (tia+shard plan)
+        id: dogfood
+        uses: ./
+        with:
+          mode: tia+shard
+          base: ${{ github.event.pull_request.base.sha || 'HEAD~1' }}
+          head: HEAD
+          shards: auto
+          binary_path: target/release/cutline
+          exec: "false"
+          summary: "true"
+
+      - name: Verify Action outputs
+        run: |
+          echo "mode=${{ steps.dogfood.outputs.mode }}"
+          echo "selected=${{ steps.dogfood.outputs.selected_tests }}/${{ steps.dogfood.outputs.total_tests }}"
+          echo "matrix=${{ steps.dogfood.outputs.matrix }}"
+          test -n "${{ steps.dogfood.outputs.mode }}"
+          test -n "${{ steps.dogfood.outputs.matrix }}"

@@ -1,0 +1,11 @@
+[package]
+name = "cutline-adapter-generic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cutline-core = { path = "../../cutline-core" }
+
+[lints]
+workspace = true
