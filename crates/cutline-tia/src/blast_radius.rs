@@ -2,6 +2,7 @@ use crate::dependency_graph::DependencyGraph;
 use cutline_core::graph_ir::TestUnit;
 use cutline_core::identifiers::{RepoRelPath, TestId};
 use cutline_core::selection_plan::BlastTrace;
+use cutline_core::snapshot_store::CoverageIndex;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Taint granularity attached to a file node during reverse-BFS propagation.
@@ -53,25 +54,65 @@ pub struct BlastRadiusResult {
 
 /// Computes the minimal safe set of affected tests via symbol-aware reverse BFS over `graph`.
 ///
-/// Key property: barrel re-export files (`export * from './a'` or `export { Foo } from './a'`)
-/// preserve `FileTaint::Symbols` so editing `AlbumService` in a shared `services/index.ts` barrel
-/// does not pull in tests that only import `UserService`.
+/// Key properties:
+/// - Barrel re-export files (`export * from './a'` or `export { Foo } from './a'`) preserve
+///   `FileTaint::Symbols` so editing `AlbumService` does not pull in `UserService` specs.
+/// - Qualified method taints (`ClassName::methodName`) match importers of `ClassName` and isolate
+///   leaf test files that never invoke `methodName` while still propagating through factories.
 pub fn compute_blast_radius(graph: &DependencyGraph, seeds: &[ImpactSeed]) -> BlastRadiusResult {
+    compute_blast_radius_with_coverage(graph, seeds, None)
+}
+
+/// Gen 2 hybrid entrypoint: unions static reverse-BFS hits with optional dynamic per-test coverage.
+pub fn compute_blast_radius_with_coverage(
+    graph: &DependencyGraph,
+    seeds: &[ImpactSeed],
+    coverage_index: Option<&CoverageIndex>,
+) -> BlastRadiusResult {
     let mut result = BlastRadiusResult::default();
     let mut taint_by_file: BTreeMap<RepoRelPath, FileTaint> = BTreeMap::new();
     let mut path_trace: BTreeMap<RepoRelPath, (String, Vec<String>)> = BTreeMap::new();
     let mut queue: VecDeque<RepoRelPath> = VecDeque::new();
 
+    // Seed optional Gen 2 dynamic coverage union for directly modified files.
+    if let Some(cov) = coverage_index {
+        let test_lookup: BTreeMap<TestId, TestUnit> = graph
+            .all_tests()
+            .into_iter()
+            .map(|t| (t.id.clone(), t))
+            .collect();
+        for seed in seeds {
+            if let Some(spans) = cov.spans_by_file.get(&seed.path) {
+                for span in spans {
+                    for tid in &span.test_ids {
+                        if let Some(unit) = test_lookup.get(tid) {
+                            record_test(
+                                unit,
+                                "dynamic coverage overlap (Gen 2)",
+                                &[seed.path.as_str().to_owned()],
+                                &mut result,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     for seed in seeds {
         if let Some(ref local_names) = seed.intra_file_only_symbols {
-            let affected_ids = graph.intra_file_reverse_closure(&seed.path, local_names);
-            let mut affected_names = local_names.clone();
+            let expanded_local = expand_method_names(local_names);
+            let affected_ids = graph.intra_file_reverse_closure(&seed.path, &expanded_local);
+            let mut affected_names = expanded_local;
             let mut exported_reached = BTreeSet::new();
 
             if let Some(fragment) = graph.fragments.get(&seed.path) {
                 for sym in &fragment.symbols {
                     if affected_ids.contains(&sym.id) {
                         affected_names.insert(sym.name.clone());
+                        if let Some((_, m)) = sym.name.rsplit_once("::") {
+                            affected_names.insert(m.to_owned());
+                        }
                         if sym.is_exported {
                             exported_reached.insert(sym.name.clone());
                         }
@@ -104,9 +145,28 @@ pub fn compute_blast_radius(graph: &DependencyGraph, seeds: &[ImpactSeed]) -> Bl
             continue;
         }
 
+        // For exported symbol seeds (e.g. `AlbumService::rename`), expand intra-file callers inside
+        // the defining file FIRST so sibling methods calling `this.rename()` also taint outward.
+        let seeded_taint = match &seed.taint {
+            FileTaint::Symbols(names) => {
+                let expanded = expand_method_names(names);
+                let affected_ids = graph.intra_file_reverse_closure(&seed.path, &expanded);
+                let mut combined = names.clone();
+                if let Some(fragment) = graph.fragments.get(&seed.path) {
+                    for sym in &fragment.symbols {
+                        if affected_ids.contains(&sym.id) && (sym.is_exported || sym.is_test) {
+                            combined.insert(sym.name.clone());
+                        }
+                    }
+                }
+                FileTaint::Symbols(combined)
+            }
+            FileTaint::WholeFile => FileTaint::WholeFile,
+        };
+
         enqueue_taint(
             &seed.path,
-            seed.taint.clone(),
+            seeded_taint,
             &seed.reason,
             vec![seed.path.as_str().to_owned()],
             &mut taint_by_file,
@@ -135,8 +195,9 @@ pub fn compute_blast_radius(graph: &DependencyGraph, seeds: &[ImpactSeed]) -> Bl
                     }
                 }
                 FileTaint::Symbols(names) => {
-                    let affected_ids = graph.intra_file_reverse_closure(&current_path, names);
-                    let mut affected_names = names.clone();
+                    let expanded = expand_method_names(names);
+                    let affected_ids = graph.intra_file_reverse_closure(&current_path, &expanded);
+                    let mut affected_names = expanded;
                     if let Some(fragment) = graph.fragments.get(&current_path) {
                         for sym in &fragment.symbols {
                             if affected_ids.contains(&sym.id) {
@@ -202,6 +263,10 @@ fn propagate_across_edge(
     importer_path: &RepoRelPath,
     edge: &cutline_core::graph_ir::ImportEdge,
 ) -> Option<FileTaint> {
+    if edge.is_type_only {
+        return None;
+    }
+
     match target_taint {
         FileTaint::WholeFile => {
             if edge.is_reexport {
@@ -211,20 +276,31 @@ fn propagate_across_edge(
                 return Some(FileTaint::WholeFile);
             }
             let imported_set: BTreeSet<String> = edge.imported_names.iter().cloned().collect();
-            narrow_importer_taint(graph, importer_path, &imported_set)
+            narrow_importer_taint(
+                graph,
+                _target_path,
+                importer_path,
+                &imported_set,
+                &BTreeSet::new(),
+            )
         }
         FileTaint::Symbols(tainted_names) => {
             if edge.is_reexport {
                 if edge.is_wildcard || edge.imported_names.is_empty() {
-                    // Barrel `export * from './service'` preserves exact tainted symbol names!
+                    // Barrel `export * from './service'` preserves exact tainted symbol/method names!
                     Some(FileTaint::Symbols(tainted_names.clone()))
                 } else {
-                    let overlap: BTreeSet<String> = edge
-                        .imported_names
-                        .iter()
-                        .filter(|n| tainted_names.contains(*n))
-                        .cloned()
-                        .collect();
+                    let mut overlap = BTreeSet::new();
+                    for tainted in tainted_names {
+                        let owner = tainted.split("::").next().unwrap_or(tainted);
+                        if edge
+                            .imported_names
+                            .iter()
+                            .any(|n| n == tainted || n == owner)
+                        {
+                            overlap.insert(tainted.clone());
+                        }
+                    }
                     if overlap.is_empty() {
                         None
                     } else {
@@ -235,16 +311,48 @@ fn propagate_across_edge(
                 // Non-reexport wildcard or side-effect import conservatively taints importer.
                 Some(FileTaint::WholeFile)
             } else {
-                let matched: BTreeSet<String> = edge
-                    .imported_names
-                    .iter()
-                    .filter(|n| tainted_names.contains(*n))
-                    .cloned()
-                    .collect();
-                if matched.is_empty() {
-                    None
+                // Match exact symbol imports AND class/type imports when only a method
+                // (`ClassName::methodName`) was modified.
+                let mut matched_whole_symbols = BTreeSet::new();
+                let mut matched_method_leaves = BTreeSet::new();
+                for tainted in tainted_names {
+                    if let Some((owner, method)) = tainted.rsplit_once("::") {
+                        if edge
+                            .imported_names
+                            .iter()
+                            .any(|n| n == owner || n == tainted)
+                        {
+                            matched_method_leaves.insert(method.to_owned());
+                            matched_whole_symbols.insert(owner.to_owned());
+                        }
+                    } else if edge.imported_names.iter().any(|n| n == tainted) {
+                        matched_whole_symbols.insert(tainted.clone());
+                    }
+                }
+
+                if matched_whole_symbols.is_empty() {
+                    return None;
+                }
+
+                // Pure method-level taint: every matched taint in this edge is a specific method
+                // (not the whole class header/constructor).
+                let all_taints_are_methods = tainted_names.iter().all(|t| t.contains("::"));
+                if all_taints_are_methods && !matched_method_leaves.is_empty() {
+                    narrow_importer_taint(
+                        graph,
+                        _target_path,
+                        importer_path,
+                        &matched_whole_symbols,
+                        &matched_method_leaves,
+                    )
                 } else {
-                    narrow_importer_taint(graph, importer_path, &matched)
+                    narrow_importer_taint(
+                        graph,
+                        _target_path,
+                        importer_path,
+                        &matched_whole_symbols,
+                        &BTreeSet::new(),
+                    )
                 }
             }
         }
@@ -255,19 +363,63 @@ fn propagate_across_edge(
 /// `importer_path` that transitively reference them (preventing unrelated sibling exports in
 /// shared utility files like `asset-utils.ts` from fanning out to the whole repository).
 ///
-/// Fail-closed invariants:
-/// - Test files always receive `WholeFile` so `beforeEach`/fixture setups are never missed.
-/// - Degraded parses, files with no parsed symbols, or references from top-level statements
-///   (`from_symbol == None`) fail closed to `WholeFile`.
+/// When `method_leaves` is non-empty, only specific methods on an imported class/type changed:
+/// - In a leaf test file (nothing imports it), if the file never references any modified method
+///   name and has no parse degradation, it is safely skipped.
+/// - In non-test files, factories/DI wrappers that reference the class still propagate safely
+///   so downstream consumers calling the method are never missed.
 fn narrow_importer_taint(
     graph: &DependencyGraph,
+    target_path: &RepoRelPath,
     importer_path: &RepoRelPath,
     imported_tainted_names: &BTreeSet<String>,
+    method_leaves: &BTreeSet<String>,
 ) -> Option<FileTaint> {
     let Some(frag) = graph.fragments.get(importer_path) else {
         return Some(FileTaint::WholeFile);
     };
-    if frag.is_test_file || frag.parse_degraded || frag.symbols.is_empty() {
+
+    if frag.parse_degraded {
+        return Some(FileTaint::WholeFile);
+    }
+
+    // Positive-evidence method-level isolation inside leaf test files:
+    // Only skip a leaf test file when (a) nothing imports it, (b) it mentions ZERO tainted method
+    // names, AND (c) it positively references at least one UNTOUCHED sibling method of the same
+    // class/type (e.g. `delete.spec.ts` calls `svc.delete()` while only `rename()` changed).
+    // If a test file imports `AlbumService` without directly invoking any known method (e.g. DI
+    // container / `TestingModule`), fail closed and select it.
+    if !method_leaves.is_empty() && frag.is_test_file {
+        let has_importers = graph
+            .reverse_importers
+            .get(importer_path)
+            .is_some_and(|v| !v.is_empty());
+        if !has_importers {
+            let mentions_tainted = frag
+                .symbol_refs
+                .iter()
+                .any(|r| method_leaves.contains(&r.target_name));
+            if !mentions_tainted {
+                let untouched_siblings = collect_untouched_sibling_methods(
+                    graph,
+                    target_path,
+                    imported_tainted_names,
+                    method_leaves,
+                );
+                let mentions_untouched_sibling = !untouched_siblings.is_empty()
+                    && frag
+                        .symbol_refs
+                        .iter()
+                        .any(|r| untouched_siblings.contains(&r.target_name));
+                if mentions_untouched_sibling {
+                    return None;
+                }
+            }
+        }
+        return Some(FileTaint::WholeFile);
+    }
+
+    if frag.is_test_file || frag.symbols.is_empty() {
         return Some(FileTaint::WholeFile);
     }
 
@@ -281,7 +433,15 @@ fn narrow_importer_taint(
         return Some(FileTaint::WholeFile);
     }
 
-    let affected_ids = graph.intra_file_reverse_closure(importer_path, imported_tainted_names);
+    let lookup_names = if !method_leaves.is_empty() {
+        let mut combined = imported_tainted_names.clone();
+        combined.extend(method_leaves.iter().cloned());
+        combined
+    } else {
+        imported_tainted_names.clone()
+    };
+
+    let affected_ids = graph.intra_file_reverse_closure(importer_path, &lookup_names);
     let mut affected_exported: BTreeSet<String> = BTreeSet::new();
     for sym in &frag.symbols {
         if affected_ids.contains(&sym.id) && (sym.is_exported || sym.is_test) {
@@ -293,13 +453,63 @@ fn narrow_importer_taint(
         // Importer imported the symbol (e.g. type-only or unused in exported functions).
         // Still check if the file itself contains inline unit tests that reference it.
         if !frag.tests.is_empty() {
-            Some(FileTaint::Symbols(imported_tainted_names.clone()))
+            Some(FileTaint::Symbols(lookup_names))
         } else {
             None
         }
     } else {
         Some(FileTaint::Symbols(affected_exported))
     }
+}
+
+/// Expands qualified method names (`ClassName::method`) to also include their bare method leaf
+/// (`method`) for intra-file identifier/property reference matching.
+fn expand_method_names(names: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut out = names.clone();
+    for name in names {
+        if let Some((_, leaf)) = name.rsplit_once("::") {
+            out.insert(leaf.to_owned());
+        }
+    }
+    out
+}
+
+/// Finds bare method names belonging to `owners` in `target_path` (or transitively re-exported
+/// through a barrel) that were NOT tainted.
+fn collect_untouched_sibling_methods(
+    graph: &DependencyGraph,
+    target_path: &RepoRelPath,
+    owners: &BTreeSet<String>,
+    tainted_leaves: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut siblings = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![target_path.clone()];
+
+    while let Some(path) = stack.pop() {
+        if !visited.insert(path.clone()) {
+            continue;
+        }
+        let Some(frag) = graph.fragments.get(&path) else {
+            continue;
+        };
+        for sym in &frag.symbols {
+            if let Some((owner, leaf)) = sym.name.rsplit_once("::")
+                && owners.contains(owner)
+                && !tainted_leaves.contains(leaf)
+            {
+                siblings.insert(leaf.to_owned());
+            }
+        }
+        for edge in &frag.imports {
+            if edge.is_reexport
+                && let Some(ref reexport_target) = edge.target_path
+            {
+                stack.push(reexport_target.clone());
+            }
+        }
+    }
+    siblings
 }
 
 fn enqueue_taint(
@@ -443,6 +653,7 @@ mod tests {
                         is_wildcard: true,
                         is_reexport: true,
                         is_unresolved: false,
+                        is_type_only: false,
                     },
                     ImportEdge {
                         target_path: Some(user_svc.clone()),
@@ -451,6 +662,7 @@ mod tests {
                         is_wildcard: true,
                         is_reexport: true,
                         is_unresolved: false,
+                        is_type_only: false,
                     },
                 ],
                 symbol_refs: Vec::new(),
@@ -483,6 +695,7 @@ mod tests {
                     is_wildcard: false,
                     is_reexport: false,
                     is_unresolved: false,
+                    is_type_only: false,
                 }],
                 symbol_refs: Vec::new(),
                 safety_triggers: Vec::new(),
@@ -514,6 +727,7 @@ mod tests {
                     is_wildcard: false,
                     is_reexport: false,
                     is_unresolved: false,
+                    is_type_only: false,
                 }],
                 symbol_refs: Vec::new(),
                 safety_triggers: Vec::new(),
@@ -723,6 +937,7 @@ mod tests {
                     is_wildcard: false,
                     is_reexport: false,
                     is_unresolved: false,
+                    is_type_only: false,
                 }],
                 symbol_refs: vec![SymbolRef {
                     from_symbol: Some(uses_mgr_id),
@@ -757,6 +972,7 @@ mod tests {
                     is_wildcard: false,
                     is_reexport: false,
                     is_unresolved: false,
+                    is_type_only: false,
                 }],
                 symbol_refs: vec![],
                 safety_triggers: vec![],
@@ -788,6 +1004,7 @@ mod tests {
                     is_wildcard: false,
                     is_reexport: false,
                     is_unresolved: false,
+                    is_type_only: false,
                 }],
                 symbol_refs: vec![],
                 safety_triggers: vec![],

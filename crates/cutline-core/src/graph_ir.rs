@@ -41,6 +41,9 @@ pub struct ImportEdge {
     pub is_wildcard: bool,
     pub is_reexport: bool,
     pub is_unresolved: bool,
+    /// True for compile-time-erased type imports (`import type { Foo }` / `export type { Foo }`).
+    #[serde(default)]
+    pub is_type_only: bool,
 }
 
 /// Directed intra-file or imported symbol reference (`from_symbol -> target_name`).

@@ -207,19 +207,80 @@ fn extract_items_in_scope<'a>(
                     .child_by_field_name("type")
                     .map(|n| clean_type_ident(node_text(n, ctx.source)))
                     .unwrap_or_else(|| "impl".to_owned());
-                let full_name = qualify_name(mod_prefix, &format!("impl::{type_name}"));
-                let id = SymbolId::new(ctx.path, &full_name);
-                ctx.symbols.push(SymbolDecl {
-                    id: id.clone(),
-                    name: type_name.clone(),
-                    kind: SymbolKind::Method,
-                    ast_body_hash: hash_node_with_attrs(&attrs, node, ctx.source),
-                    is_exported: true,
-                    is_test: false,
-                    start_line: node.start_position().row as u32 + 1,
-                    end_line: node.end_position().row as u32 + 1,
-                });
-                collect_identifier_refs(node, &id, &type_name, ctx);
+                let is_trait_impl = node.child_by_field_name("trait").is_some();
+
+                if let Some(body) = node.child_by_field_name("body") {
+                    // Hash the impl header (attributes, trait, type, generics, where clause, non-fn items)
+                    // separately from individual method bodies so editing `Foo::a` isolates `Foo::b`.
+                    let mut header_tokens = Vec::new();
+                    for attr in &attrs {
+                        collect_non_comment_tokens(*attr, ctx.source, &mut header_tokens);
+                    }
+                    collect_impl_header_tokens(node, body, ctx.source, &mut header_tokens);
+                    let header_full = qualify_name(mod_prefix, &format!("impl::{type_name}"));
+                    let header_id = SymbolId::new(ctx.path, &header_full);
+                    ctx.symbols.push(SymbolDecl {
+                        id: header_id.clone(),
+                        name: type_name.clone(),
+                        kind: SymbolKind::Struct,
+                        ast_body_hash: ContentHash::hash_tokens(header_tokens),
+                        is_exported: true,
+                        is_test: false,
+                        start_line: node.start_position().row as u32 + 1,
+                        end_line: node.end_position().row as u32 + 1,
+                    });
+
+                    let mut body_cursor = body.walk();
+                    let body_children: Vec<Node<'a>> = body.children(&mut body_cursor).collect();
+                    let mut m_attrs: Vec<Node<'a>> = Vec::new();
+                    for child in body_children {
+                        if is_comment_or_trivia(child.kind()) {
+                            continue;
+                        }
+                        if child.kind() == "attribute_item" {
+                            m_attrs.push(child);
+                            continue;
+                        }
+                        let cur_attrs = std::mem::take(&mut m_attrs);
+                        if child.kind() == "function_item"
+                            && let Some(m_name_node) = child.child_by_field_name("name")
+                        {
+                            let m_name = node_text(m_name_node, ctx.source).to_owned();
+                            let qualified = format!("{type_name}::{m_name}");
+                            let full_name = qualify_name(mod_prefix, &qualified);
+                            let m_id = SymbolId::new(ctx.path, &full_name);
+                            let is_exported =
+                                is_trait_impl || has_pub_visibility(child, ctx.source);
+                            ctx.symbols.push(SymbolDecl {
+                                id: m_id.clone(),
+                                name: qualified,
+                                kind: SymbolKind::Method,
+                                ast_body_hash: hash_node_with_attrs(&cur_attrs, child, ctx.source),
+                                is_exported,
+                                is_test: false,
+                                start_line: child.start_position().row as u32 + 1,
+                                end_line: child.end_position().row as u32 + 1,
+                            });
+                            collect_identifier_refs(child, &m_id, &m_name, ctx);
+                        } else {
+                            collect_identifier_refs(child, &header_id, &type_name, ctx);
+                        }
+                    }
+                } else {
+                    let full_name = qualify_name(mod_prefix, &format!("impl::{type_name}"));
+                    let id = SymbolId::new(ctx.path, &full_name);
+                    ctx.symbols.push(SymbolDecl {
+                        id: id.clone(),
+                        name: type_name.clone(),
+                        kind: SymbolKind::Method,
+                        ast_body_hash: hash_node_with_attrs(&attrs, node, ctx.source),
+                        is_exported: true,
+                        is_test: false,
+                        start_line: node.start_position().row as u32 + 1,
+                        end_line: node.end_position().row as u32 + 1,
+                    });
+                    collect_identifier_refs(node, &id, &type_name, ctx);
+                }
             }
             "mod_item" => {
                 if let Some(name_node) = node.child_by_field_name("name") {
@@ -240,6 +301,7 @@ fn extract_items_in_scope<'a>(
                             is_wildcard: true,
                             is_reexport,
                             is_unresolved: target.is_none(),
+                            is_type_only: false,
                         });
                     }
                 }
@@ -335,6 +397,7 @@ fn extract_rust_use_edges(
             is_wildcard,
             is_reexport,
             is_unresolved: false,
+            is_type_only: false,
         });
     }
 }
@@ -460,8 +523,43 @@ fn collect_identifier_refs<'a>(
     }
 }
 
+fn collect_impl_header_tokens<'a>(
+    node: Node<'a>,
+    impl_body: Node<'a>,
+    source: &'a [u8],
+    out: &mut Vec<&'a [u8]>,
+) {
+    if is_comment_or_trivia(node.kind()) {
+        return;
+    }
+    if node.id() == impl_body.id() {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if child.kind() == "function_item" || child.kind() == "attribute_item" {
+                continue;
+            }
+            collect_non_comment_tokens(child, source, out);
+        }
+        return;
+    }
+    if node.child_count() == 0 {
+        let bytes = &source[node.byte_range()];
+        if !bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            out.push(bytes);
+        }
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_impl_header_tokens(child, impl_body, source, out);
+    }
+}
+
 fn collect_idents_walk(node: Node<'_>, source: &[u8], out: &mut BTreeSet<String>) {
-    if matches!(node.kind(), "identifier" | "type_identifier") {
+    if matches!(
+        node.kind(),
+        "identifier" | "type_identifier" | "field_identifier"
+    ) {
         let text = node_text(node, source);
         if text.len() > 1 {
             out.insert(text.to_owned());

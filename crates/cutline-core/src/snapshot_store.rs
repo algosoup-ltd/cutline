@@ -1,6 +1,6 @@
 use crate::adapter_contract::AdapterMatch;
 use crate::graph_ir::FileFragment;
-use crate::identifiers::RepoRelPath;
+use crate::identifiers::{RepoRelPath, TestId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -9,7 +9,7 @@ use std::path::Path;
 use thiserror::Error;
 
 pub const SNAPSHOT_MAGIC: &[u8; 4] = b"CTLN";
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
 #[derive(Debug, Error)]
@@ -26,6 +26,20 @@ pub enum SnapshotStoreError {
     CompressFailed(String),
 }
 
+/// Dynamic per-test line coverage span reserved for Gen 2 hybrid coverage (Issue #13).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineCoverageSpan {
+    pub start_line: u32,
+    pub end_line: u32,
+    pub test_ids: Vec<TestId>,
+}
+
+/// Optional dynamic coverage map cached alongside static AST fragments (`None` in Gen 1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageIndex {
+    pub spans_by_file: BTreeMap<RepoRelPath, Vec<LineCoverageSpan>>,
+}
+
 /// Persistent graph state cached between runs (locally in `.cutline/graph.bin.zst` or via `actions/cache`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphSnapshot {
@@ -33,6 +47,8 @@ pub struct GraphSnapshot {
     pub git_rev: String,
     pub workspaces: Vec<AdapterMatch>,
     pub fragments: BTreeMap<RepoRelPath, FileFragment>,
+    #[serde(default)]
+    pub coverage_index: Option<CoverageIndex>,
 }
 
 /// Outcome of loading a cached snapshot. Corrupt or version-mismatched files never panic CI.
@@ -173,6 +189,7 @@ mod tests {
                     parse_degraded: false,
                 },
             )]),
+            coverage_index: None,
         }
     }
 

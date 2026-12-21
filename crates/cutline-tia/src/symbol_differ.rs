@@ -1,4 +1,4 @@
-use cutline_core::graph_ir::{FileFragment, SymbolDecl};
+use cutline_core::graph_ir::{FileFragment, ImportEdge, SymbolDecl, SymbolKind};
 use cutline_core::identifiers::SymbolId;
 use std::collections::BTreeMap;
 
@@ -46,7 +46,11 @@ pub fn diff_fragments(base: Option<&FileFragment>, head: Option<&FileFragment>) 
         };
     }
 
-    if base.imports != head.imports {
+    let base_runtime_imports: Vec<&ImportEdge> =
+        base.imports.iter().filter(|e| !e.is_type_only).collect();
+    let head_runtime_imports: Vec<&ImportEdge> =
+        head.imports.iter().filter(|e| !e.is_type_only).collect();
+    if base_runtime_imports != head_runtime_imports {
         return FileDiffOutcome::WholeFileChanged {
             reason: "module imports or re-exports changed".to_owned(),
         };
@@ -91,12 +95,26 @@ pub fn diff_fragments(base: Option<&FileFragment>, head: Option<&FileFragment>) 
     }
 
     if changed.is_empty() {
-        FileDiffOutcome::NoSemanticChange
-    } else {
-        FileDiffOutcome::SymbolsChanged {
-            changed_symbols: changed,
-            has_exported_change,
-        }
+        return FileDiffOutcome::NoSemanticChange;
+    }
+
+    // TypeScript erases `interface` and `type` aliases completely at runtime (`enum` emits JS
+    // and is SymbolKind::Enum, so it stays runtime-tainting). Only `.test-d.ts` type-test files
+    // care about pure type-only edits.
+    let is_ts_type_test =
+        head.path.as_str().ends_with(".test-d.ts") || head.path.as_str().ends_with(".test-d.tsx");
+    if head.language == "ts"
+        && !is_ts_type_test
+        && changed
+            .iter()
+            .all(|s| matches!(s.kind, SymbolKind::Interface | SymbolKind::TypeAlias))
+    {
+        return FileDiffOutcome::NoSemanticChange;
+    }
+
+    FileDiffOutcome::SymbolsChanged {
+        changed_symbols: changed,
+        has_exported_change,
     }
 }
 

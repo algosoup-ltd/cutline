@@ -383,3 +383,232 @@ mod tests {
     assert_eq!(plan.selected_tests.len(), 1);
     assert_eq!(plan.selected_tests[0].filter_token, "tests::test_square");
 }
+
+#[test]
+fn m4_ts_class_methods_import_type_pruning_and_svelte_scripts() {
+    let dir = tempdir().unwrap();
+    init_git_repo(dir.path());
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"web","devDependencies":{"vitest":"^2.0.0"},"scripts":{"test":"vitest"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/types.ts"),
+        "export interface AlbumDto { id: string; }\nexport type AlbumKind = 'public' | 'private';\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/album.service.ts"),
+        r#"
+import type { AlbumDto } from './types';
+export class AlbumService {
+  rename(dto: AlbumDto, name: string) { return name; }
+  archive(dto: AlbumDto) { return dto.id; }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/rename.spec.ts"),
+        r#"
+import { AlbumService } from './album.service';
+describe('rename', () => { it('renames', () => { new AlbumService().rename({ id: '1' }, 'a'); }); });
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/archive.spec.ts"),
+        r#"
+import { AlbumService } from './album.service';
+describe('archive', () => { it('archives', () => { new AlbumService().archive({ id: '1' }); }); });
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/Card.svelte"),
+        r#"<script lang="ts">
+import { AlbumService } from './album.service';
+export function renderLabel() { return new AlbumService().rename({ id: '1' }, 'x'); }
+</script>
+<div>Album Card</div>
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/card.spec.ts"),
+        r#"
+import Card from './Card.svelte';
+describe('Card', () => { it('renders', () => { expect(Card).toBeDefined(); }); });
+"#,
+    )
+    .unwrap();
+    let base = commit_all(dir.path(), "base");
+
+    let ts = TypeScriptAdapter;
+    let generic = GenericFallbackAdapter;
+    let adapters: Vec<&dyn LanguageAdapter> = vec![&ts, &generic];
+    let cfg = CutlineConfig::default();
+
+    // 1. Pure TypeScript interface/type edit -> 0 runtime tests selected
+    fs::write(
+        dir.path().join("src/types.ts"),
+        "export interface AlbumDto { id: string; title?: string; }\nexport type AlbumKind = 'public' | 'private';\n",
+    )
+    .unwrap();
+    let type_rev = commit_all(dir.path(), "edit interface only");
+    let type_plan = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &base,
+        head_rev: &type_rev,
+        cache_path: None,
+        update_cache: false,
+        package_filter: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(type_plan.mode, SelectionMode::Selected);
+    assert_eq!(type_plan.selected_tests.len(), 0);
+
+    // 2. Method-level edit: editing `AlbumService.rename` selects `rename.spec.ts` + `card.spec.ts`
+    // (via Card.svelte calling rename), while skipping `archive.spec.ts`!
+    fs::write(
+        dir.path().join("src/album.service.ts"),
+        r#"
+import type { AlbumDto } from './types';
+export class AlbumService {
+  rename(dto: AlbumDto, name: string) { return name.trim(); }
+  archive(dto: AlbumDto) { return dto.id; }
+}
+"#,
+    )
+    .unwrap();
+    let method_rev = commit_all(dir.path(), "edit rename method");
+    let method_plan = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &type_rev,
+        head_rev: &method_rev,
+        cache_path: None,
+        update_cache: false,
+        package_filter: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(method_plan.mode, SelectionMode::Selected);
+    let selected_files: std::collections::BTreeSet<&str> = method_plan
+        .selected_tests
+        .iter()
+        .map(|t| t.file.as_str())
+        .collect();
+    assert!(selected_files.contains("src/rename.spec.ts"));
+    assert!(selected_files.contains("src/card.spec.ts"));
+    assert!(!selected_files.contains("src/archive.spec.ts"));
+
+    // 3. Svelte template edit selects `card.spec.ts` cleanly without FullFallback!
+    fs::write(
+        dir.path().join("src/Card.svelte"),
+        r#"<script lang="ts">
+import { AlbumService } from './album.service';
+export function renderLabel() { return new AlbumService().rename({ id: '1' }, 'x'); }
+</script>
+<div>Updated Album Card</div>
+"#,
+    )
+    .unwrap();
+    let svelte_rev = commit_all(dir.path(), "edit svelte template");
+    let svelte_plan = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &method_rev,
+        head_rev: &svelte_rev,
+        cache_path: None,
+        update_cache: false,
+        package_filter: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(svelte_plan.mode, SelectionMode::Selected);
+    assert_eq!(svelte_plan.selected_tests.len(), 1);
+    assert_eq!(
+        svelte_plan.selected_tests[0].file.as_str(),
+        "src/card.spec.ts"
+    );
+}
+
+#[test]
+fn rust_impl_method_isolation_skips_unrelated_method_tests() {
+    let dir = tempdir().unwrap();
+    init_git_repo(dir.path());
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"calc\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/lib.rs"),
+        r#"
+pub struct Calc;
+impl Calc {
+    pub fn add_one(x: i32) -> i32 { x + 1 }
+    pub fn sub_one(x: i32) -> i32 { x - 1 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_add_one() { assert_eq!(Calc::add_one(1), 2); }
+    #[test]
+    fn test_sub_one() { assert_eq!(Calc::sub_one(1), 0); }
+}
+"#,
+    )
+    .unwrap();
+    let base = commit_all(dir.path(), "base");
+
+    fs::write(
+        dir.path().join("src/lib.rs"),
+        r#"
+pub struct Calc;
+impl Calc {
+    pub fn add_one(x: i32) -> i32 { x + 2 }
+    pub fn sub_one(x: i32) -> i32 { x - 1 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_add_one() { assert_eq!(Calc::add_one(1), 2); }
+    #[test]
+    fn test_sub_one() { assert_eq!(Calc::sub_one(1), 0); }
+}
+"#,
+    )
+    .unwrap();
+    let head = commit_all(dir.path(), "edit add_one");
+
+    let rust = RustAdapter;
+    let generic = GenericFallbackAdapter;
+    let adapters: Vec<&dyn LanguageAdapter> = vec![&rust, &generic];
+    let cfg = CutlineConfig::default();
+
+    let plan = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &base,
+        head_rev: &head,
+        cache_path: None,
+        update_cache: false,
+        package_filter: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(plan.mode, SelectionMode::Selected);
+    assert_eq!(plan.selected_tests.len(), 1);
+    assert_eq!(plan.selected_tests[0].filter_token, "tests::test_add_one");
+}

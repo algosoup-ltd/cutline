@@ -2,7 +2,9 @@ use cutline_core::adapter_contract::AdapterMatch;
 use cutline_core::identifiers::RepoRelPath;
 use std::path::Path;
 
-const PROBE_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
+const PROBE_EXTENSIONS: &[&str] = &[
+    ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".svelte",
+];
 
 /// Outcome of resolving a TypeScript/JavaScript import specifier.
 #[derive(Debug, Clone, PartialEq, Eq)]

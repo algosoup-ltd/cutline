@@ -28,7 +28,7 @@ impl LanguageAdapter for TypeScriptAdapter {
         let name = path.file_name().unwrap_or("");
         matches!(
             path.extension(),
-            Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs")
+            Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "svelte")
         ) || matches!(
             name,
             "package.json" | "tsconfig.json" | "tsconfig.build.json" | "tsconfig.spec.json"

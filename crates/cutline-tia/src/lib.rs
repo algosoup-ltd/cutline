@@ -5,7 +5,7 @@ pub mod fail_closed_guard;
 pub mod git_diff_reader;
 pub mod symbol_differ;
 
-use crate::blast_radius::{FileTaint, ImpactSeed, compute_blast_radius};
+use crate::blast_radius::{FileTaint, ImpactSeed, compute_blast_radius_with_coverage};
 use crate::boundary_propagator::evaluate_boundaries;
 use crate::dependency_graph::DependencyGraph;
 use crate::fail_closed_guard::FailClosedGuard;
@@ -19,7 +19,7 @@ use cutline_core::selection_plan::{
     FallbackReason, SELECTION_PLAN_SCHEMA_VERSION, SelectionMode, SelectionPlan,
 };
 use cutline_core::snapshot_store::{
-    CacheLoadOutcome, GraphSnapshot, SNAPSHOT_SCHEMA_VERSION, SnapshotStore,
+    CacheLoadOutcome, CoverageIndex, GraphSnapshot, SNAPSHOT_SCHEMA_VERSION, SnapshotStore,
 };
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -115,7 +115,7 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
 
     // 3. Load cached graph snapshot or index repository at `head` in parallel.
     let mut cache_warnings: Vec<FallbackReason> = Vec::new();
-    let (mut graph, cache_was_hit) = load_or_build_graph(
+    let (mut graph, cache_was_hit, coverage_index) = load_or_build_graph(
         req,
         &workspaces,
         &merge_base,
@@ -137,6 +137,7 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
             git_rev: resolved_head.clone(),
             workspaces: workspaces.clone(),
             fragments: graph.fragments.clone(),
+            coverage_index: coverage_index.clone(),
         };
         let _ = SnapshotStore::save(cache_path, &snapshot);
     }
@@ -328,8 +329,8 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
         });
     }
 
-    // 7. Run symbol-aware reverse transitive closure + merge any package-scoped fallbacks.
-    let mut blast = compute_blast_radius(&graph, &seeds);
+    // 7. Run symbol-aware reverse transitive closure (+ optional Gen 2 coverage union) + merge package fallbacks.
+    let mut blast = compute_blast_radius_with_coverage(&graph, &seeds, coverage_index.as_ref());
     let fallback_packages = boundary.fallback_packages;
     for pkg in &fallback_packages {
         for test in graph.tests_in_package(pkg) {
@@ -389,7 +390,7 @@ fn load_or_build_graph(
     resolved_head: &str,
     diff_entries: &[ChangedFile],
     cache_warnings: &mut Vec<FallbackReason>,
-) -> Result<(DependencyGraph, bool), TiaError> {
+) -> Result<(DependencyGraph, bool, Option<CoverageIndex>), TiaError> {
     if let Some(ref cache_path) = req.cache_path {
         match SnapshotStore::load(cache_path) {
             CacheLoadOutcome::Loaded(snapshot)
@@ -398,10 +399,10 @@ fn load_or_build_graph(
                 // Warm cache hit! If cached at `base`, caller applies `diff_entries` delta to reach `head`.
                 let graph = DependencyGraph::from_fragments(snapshot.fragments);
                 if snapshot.git_rev == resolved_base && diff_entries.is_empty() {
-                    return Ok((graph, true));
+                    return Ok((graph, true, snapshot.coverage_index));
                 }
                 // Keep graph ready for delta application in step 5.
-                return Ok((graph, true));
+                return Ok((graph, true, snapshot.coverage_index));
             }
             CacheLoadOutcome::Invalidated { reason } => {
                 cache_warnings.push(FallbackReason::CacheCorrupted { detail: reason });
@@ -440,7 +441,7 @@ fn load_or_build_graph(
         fragments.insert(frag.path.clone(), frag);
     }
 
-    Ok((DependencyGraph::from_fragments(fragments), false))
+    Ok((DependencyGraph::from_fragments(fragments), false, None))
 }
 
 fn select_adapter_for_path<'a>(
