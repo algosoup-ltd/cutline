@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/cutline-core",
+  "crates/cutline-tia",
+  "crates/adapters/cutline-adapter-generic",
+  "crates/adapters/cutline-adapter-rust",
+  "crates/adapters/cutline-adapter-ts",
+  "crates/cutline-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/algosoup-ltd/cutline"
+
+[workspace.dependencies]
+blake3 = "1.8"
+clap = { version = "4.6", features = ["derive"] }
+globset = "0.4"
+ignore = "0.4"
+postcard = { version = "1.1", features = ["alloc"] }
+quick-xml = "0.37"
+rayon = "1.12"
+schemars = "1.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.20"
+thiserror = "2.0"
+toml = "0.8"
+tree-sitter = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+zstd = "0.13"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"

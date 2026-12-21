@@ -1,0 +1,385 @@
+#![allow(clippy::unwrap_used)]
+
+use cutline_adapter_generic::GenericFallbackAdapter;
+use cutline_adapter_rust::RustAdapter;
+use cutline_adapter_ts::TypeScriptAdapter;
+use cutline_core::adapter_contract::LanguageAdapter;
+use cutline_core::cutline_config::CutlineConfig;
+use cutline_core::graph_ir::TestUnit;
+use cutline_core::identifiers::{PackageId, RepoRelPath, TestId};
+use cutline_core::selection_plan::{FallbackReason, SelectionMode};
+use cutline_tia::{AnalyseRequest, analyse_impact};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use tempfile::tempdir;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn init_git_repo(dir: &Path) {
+    git(dir, &["init", "-b", "main"]);
+    git(dir, &["config", "user.email", "test@cutline.dev"]);
+    git(dir, &["config", "user.name", "Cutline Test"]);
+}
+
+fn commit_all(dir: &Path, msg: &str) -> String {
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", msg]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn t1_and_t2_rust_same_file_symbol_isolation_and_comment_noop() {
+    let dir = tempdir().unwrap();
+    init_git_repo(dir.path());
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"math\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/lib.rs"),
+        r#"
+fn square(x: i32) -> i32 { x * x }
+fn sqrt_int(x: i32) -> i32 { x / 2 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_square() { assert_eq!(square(3), 9); }
+    #[test]
+    fn test_sqrt() { assert_eq!(sqrt_int(4), 2); }
+}
+"#,
+    )
+    .unwrap();
+    let base = commit_all(dir.path(), "base");
+
+    // T2: Comment-only edit selects 0 tests
+    fs::write(
+        dir.path().join("src/lib.rs"),
+        r#"
+// Clarifying comment about square
+fn square(x: i32) -> i32 {
+    /* still x * x */
+    x * x
+}
+fn sqrt_int(x: i32) -> i32 { x / 2 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_square() { assert_eq!(square(3), 9); }
+    #[test]
+    fn test_sqrt() { assert_eq!(sqrt_int(4), 2); }
+}
+"#,
+    )
+    .unwrap();
+    let comment_rev = commit_all(dir.path(), "comment only");
+
+    // T1: Edit `square()` only -> selects `test_square` and skips `test_sqrt`
+    fs::write(
+        dir.path().join("src/lib.rs"),
+        r#"
+fn square(x: i32) -> i32 { x * x + 1 }
+fn sqrt_int(x: i32) -> i32 { x / 2 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_square() { assert_eq!(square(3), 9); }
+    #[test]
+    fn test_sqrt() { assert_eq!(sqrt_int(4), 2); }
+}
+"#,
+    )
+    .unwrap();
+    let edit_rev = commit_all(dir.path(), "edit square");
+
+    let rust = RustAdapter;
+    let generic = GenericFallbackAdapter;
+    let adapters: Vec<&dyn LanguageAdapter> = vec![&rust, &generic];
+    let cfg = CutlineConfig::default();
+
+    let comment_plan = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &base,
+        head_rev: &comment_rev,
+        cache_path: None,
+        update_cache: false,
+        package_filter: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(comment_plan.mode, SelectionMode::Selected);
+    assert_eq!(comment_plan.selected_tests.len(), 0);
+    assert_eq!(comment_plan.total_discovered_tests, 2);
+
+    let edit_plan = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &comment_rev,
+        head_rev: &edit_rev,
+        cache_path: None,
+        update_cache: false,
+        package_filter: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(edit_plan.mode, SelectionMode::Selected);
+    assert_eq!(edit_plan.selected_tests.len(), 1);
+    assert_eq!(
+        edit_plan.selected_tests[0].filter_token,
+        "tests::test_square"
+    );
+}
+
+#[test]
+fn t3_and_t4_ts_barrel_aliases_and_fail_closed_triggers() {
+    let dir = tempdir().unwrap();
+    init_git_repo(dir.path());
+    fs::create_dir_all(dir.path().join("src/services")).unwrap();
+    fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"demo","devDependencies":{"vitest":"^2.0.0"},"scripts":{"test":"vitest"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tsconfig.json"),
+        r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/services/album.service.ts"),
+        "export class AlbumService { rename(n: string) { return n; } }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/services/user.service.ts"),
+        "export class UserService { fetch(id: string) { return id; } }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/services/index.ts"),
+        "export * from './album.service';\nexport * from './user.service';\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/services/album.service.spec.ts"),
+        "import { AlbumService } from '@/services';\ndescribe('Album', () => { it('renames', () => {}); });\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/services/user.service.spec.ts"),
+        "import { UserService } from '@/services';\ndescribe('User', () => { it('fetches', () => {}); });\n",
+    )
+    .unwrap();
+    let base = commit_all(dir.path(), "base");
+
+    // T3: Edit AlbumService only -> traverses barrel & alias, skips user.service.spec.ts
+    fs::write(
+        dir.path().join("src/services/album.service.ts"),
+        "export class AlbumService { rename(n: string) { return n.trim(); } }\n",
+    )
+    .unwrap();
+    let head = commit_all(dir.path(), "edit album");
+
+    let ts = TypeScriptAdapter;
+    let generic = GenericFallbackAdapter;
+    let adapters: Vec<&dyn LanguageAdapter> = vec![&ts, &generic];
+    let cfg = CutlineConfig::default();
+
+    let plan = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &base,
+        head_rev: &head,
+        cache_path: Some(dir.path().join(".cutline/graph.bin.zst")),
+        update_cache: true,
+        package_filter: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(plan.mode, SelectionMode::Selected);
+    assert_eq!(plan.selected_tests.len(), 1);
+    assert_eq!(
+        plan.selected_tests[0].file.as_str(),
+        "src/services/album.service.spec.ts"
+    );
+
+    // T4: Lockfile edit triggers FullFallback with explicit LockfileChanged reason
+    fs::write(
+        dir.path().join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\n",
+    )
+    .unwrap();
+    let lock_rev = commit_all(dir.path(), "lockfile");
+    let lock_plan = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &head,
+        head_rev: &lock_rev,
+        cache_path: Some(dir.path().join(".cutline/graph.bin.zst")),
+        update_cache: false,
+        package_filter: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(lock_plan.mode, SelectionMode::FullFallback);
+    assert!(
+        lock_plan
+            .fallback_reasons
+            .iter()
+            .any(|r| matches!(r, FallbackReason::LockfileChanged { .. }))
+    );
+
+    // T4b: Unadapted extension (.sql) triggers fail-closed fallback instead of silent skip
+    fs::write(dir.path().join("schema.sql"), "CREATE TABLE t(id INT);\n").unwrap();
+    let sql_rev = commit_all(dir.path(), "sql change");
+    let sql_plan = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &lock_rev,
+        head_rev: &sql_rev,
+        cache_path: None,
+        update_cache: false,
+        package_filter: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(sql_plan.mode, SelectionMode::FullFallback);
+}
+
+#[test]
+fn t6_command_builder_coalesces_above_arg_max_budget() {
+    let ts = TypeScriptAdapter;
+    let ws = cutline_core::adapter_contract::AdapterMatch {
+        adapter_id: "ts".to_owned(),
+        workspace_root: RepoRelPath::repo_root_marker(),
+        package_id: PackageId::new("big-app"),
+        runner: "vitest".to_owned(),
+        metadata: std::collections::BTreeMap::from([(
+            "package_manager".to_owned(),
+            "pnpm".to_owned(),
+        )]),
+    };
+    let tests: Vec<TestUnit> = (0..1000)
+        .map(|i| {
+            let file =
+                RepoRelPath::parse(format!("src/modules/mod_{i}/feature_{i}.spec.ts")).unwrap();
+            TestUnit {
+                id: TestId::new("ts", &file, "works"),
+                adapter: "ts".to_owned(),
+                package: PackageId::new("big-app"),
+                file,
+                symbol_name: None,
+                filter_token: "works".to_owned(),
+            }
+        })
+        .collect();
+    let cfg = CutlineConfig::default();
+    let cmds = ts
+        .build_run_command(&ws, &tests, &tests, false, &cfg)
+        .unwrap();
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0].args, vec!["exec", "vitest", "run"]);
+    assert!(cmds[0].coalesced_to_files);
+}
+
+#[test]
+fn t8_diverged_base_branch_uses_merge_base_and_ignores_unrelated_main_lockfile_edits() {
+    let dir = tempdir().unwrap();
+    init_git_repo(dir.path());
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"math\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/lib.rs"),
+        r#"
+fn square(x: i32) -> i32 { x * x }
+fn sqrt_int(x: i32) -> i32 { x / 2 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_square() { assert_eq!(square(3), 9); }
+    #[test]
+    fn test_sqrt() { assert_eq!(sqrt_int(4), 2); }
+}
+"#,
+    )
+    .unwrap();
+    let _fork_point = commit_all(dir.path(), "fork point");
+
+    // PR branch edits only `square`
+    git(dir.path(), &["checkout", "-b", "feat-pr"]);
+    fs::write(
+        dir.path().join("src/lib.rs"),
+        r#"
+fn square(x: i32) -> i32 { x * x + 2 }
+fn sqrt_int(x: i32) -> i32 { x / 2 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_square() { assert_eq!(square(3), 9); }
+    #[test]
+    fn test_sqrt() { assert_eq!(sqrt_int(4), 2); }
+}
+"#,
+    )
+    .unwrap();
+    let pr_head = commit_all(dir.path(), "pr edit");
+
+    // Meanwhile `main` advances with a `Cargo.lock` edit that the PR never touched
+    git(dir.path(), &["checkout", "main"]);
+    fs::write(dir.path().join("Cargo.lock"), "# lockfile bump on main\n").unwrap();
+    let main_tip = commit_all(dir.path(), "main lockfile bump");
+
+    git(dir.path(), &["checkout", "feat-pr"]);
+
+    let rust = RustAdapter;
+    let generic = GenericFallbackAdapter;
+    let adapters: Vec<&dyn LanguageAdapter> = vec![&rust, &generic];
+    let cfg = CutlineConfig::default();
+
+    let plan = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &main_tip,
+        head_rev: &pr_head,
+        cache_path: None,
+        update_cache: false,
+        package_filter: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(plan.mode, SelectionMode::Selected);
+    assert_eq!(plan.selected_tests.len(), 1);
+    assert_eq!(plan.selected_tests[0].filter_token, "tests::test_square");
+}

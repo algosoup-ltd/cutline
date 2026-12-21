@@ -1,0 +1,25 @@
+[package]
+name = "cutline-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cutline"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+cutline-adapter-generic = { path = "../adapters/cutline-adapter-generic" }
+cutline-adapter-rust = { path = "../adapters/cutline-adapter-rust" }
+cutline-adapter-ts = { path = "../adapters/cutline-adapter-ts" }
+cutline-core = { path = "../cutline-core" }
+cutline-tia = { path = "../cutline-tia" }
+schemars.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

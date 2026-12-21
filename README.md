@@ -40,7 +40,7 @@ Cutline (Rust binary `cutline` + GitHub Action · zero external server · state 
 │  ├─ cutline shard      Timing-aware LPT bin-packer + dynamic shard-count scaling
 │  ├─ cutline filter     Fail-first test ordering & flake guard
 │  ├─ cutline matrix     Empirical 2^k module ablation harness (baseline vs combos on real PRs)
-│  └─ cutline optimize   Telemetry-driven selector predicting the winning combo without 2^k runs
+│  └─ cutline optimise   Telemetry-driven selector predicting the winning combo without 2^k runs
 ├─ Language Adapters (thin plug-ins: discover · graph · run subset · parse timings)
 │  ├─ Phase 1 Core       Rust (cargo/nextest) · Python (pytest) · TS/JS (vitest/jest/playwright) · Go (go test)
 │  └─ Phase 2+           C/C++ · Java/Kotlin · Dart/Flutter · Ruby · PHP · custom adapter interface
@@ -66,7 +66,7 @@ flowchart LR
 3. **Symbol-level precision with fail-closed safety:** Editing `square()` must not re-run `test_sqrt()` even inside the same file. Whenever a PR touches lockfiles, build/CI configs, database migrations, shared FFI/IDL schemas, or unresolvable dynamic boundaries, Cutline fails closed to a safe broader scope or full suite — **zero missed regressions is a harder invariant than maximum speedup**.
 4. **Zero external server, zero PR-comment spam:** Authoritative graph and timing state lives in `actions/cache` (updated on default-branch pushes, read with PR deltas on pull requests; target `< 5 MB`). Summaries write to GitHub's native `$GITHUB_STEP_SUMMARY` tab by default rather than posting noisy PR comments.
 5. **No invasive build-system rewrites:** Users keep `cargo test`, `pytest`, `vitest`, `go test`, and their existing `.github/workflows/*.yml` structure. Adoption is a drop-in step/job, not a migration to Bazel, Buck2, or a custom build tool.
-6. **Code-first docs & exact technical naming:** Subcommands keep standard engineering terms (`tia`, `shard`, `filter`, `matrix`, `optimize`) paired with in-repo `docs/` and a machine-generated root `llms.txt` checked in CI against Rust `clap`/`schemars` definitions so humans and coding agents never hallucinate flags.
+6. **Code-first docs & exact technical naming:** Subcommands keep standard engineering terms (`tia`, `shard`, `filter`, `matrix`, `optimise`) paired with in-repo `docs/` and a machine-generated root `llms.txt` checked in CI against Rust `clap`/`schemars` definitions so humans and coding agents never hallucinate flags.
 
 ---
 
@@ -78,7 +78,7 @@ flowchart LR
 | `cutline shard` | Partition a test set across `N` (or `auto`) parallel runners using historical timings via LPT bin-packing | Planned (Phase 2) |
 | `cutline matrix` | Run `2^k` empirical ablations (`baseline`, `tia`, `shard`, `tia + shard`) on historical PRs to measure recall & speedup | Planned (Phase 2b) |
 | `cutline filter` | Reorder tests fail-first by historical failure rate/recency/duration and guard known flakes | Planned (Phase 3) |
-| `cutline optimize` | Inspect repo telemetry (skew, test share, language mix, diff radius) to auto-enable the winning module subset | Planned (Phase 3) |
+| `cutline optimise` | Inspect repo telemetry (skew, test share, language mix, diff radius) to auto-enable the winning module subset | Planned (Phase 3) |
 
 ---
 
@@ -104,4 +104,4 @@ Every major component is tracked as an independently implementable issue on this
 
 - **Phase 1 (MVP):** `#1` Core CLI & Adapter Contract · `#2` `cutline tia` · `#3` Core Adapters (`Rust`, `Python`, `TS/JS`, `Go`) · `#4` 5-Repo Polyglot Replay Benchmark · `#5` Drop-In GitHub Action Wrapper
 - **Phase 2 (Sharding & Ablation):** `#6` `cutline shard` · `#8` `cutline matrix` (`2² = 4` empirical proof table) · `#11` Code-First Docs, Generated `llms.txt` & CI Drift Gate
-- **Phase 3 (Expansion & Auto-Optimization):** `#7` `cutline filter` · `#9` `cutline optimize` · `#10` Extended Language Adapters (`C/C++`, `Java/Kotlin`, `Dart/Flutter`, `Ruby`, `PHP`)
+- **Phase 3 (Expansion & Auto-Optimisation):** `#7` `cutline filter` · `#9` `cutline optimise` · `#10` Extended Language Adapters (`C/C++`, `Java/Kotlin`, `Dart/Flutter`, `Ruby`, `PHP`)
