@@ -1,4 +1,6 @@
 use cutline_adapter_generic::GenericFallbackAdapter;
+use cutline_adapter_go::GoAdapter;
+use cutline_adapter_python::PythonAdapter;
 use cutline_adapter_rust::RustAdapter;
 use cutline_adapter_ts::TypeScriptAdapter;
 use cutline_core::adapter_contract::LanguageAdapter;
@@ -7,6 +9,8 @@ use cutline_core::adapter_contract::LanguageAdapter;
 pub struct AdapterRegistry {
     rust: RustAdapter,
     ts: TypeScriptAdapter,
+    python: PythonAdapter,
+    go: GoAdapter,
     generic: GenericFallbackAdapter,
 }
 
@@ -15,11 +19,13 @@ impl AdapterRegistry {
         Self {
             rust: RustAdapter,
             ts: TypeScriptAdapter,
+            python: PythonAdapter,
+            go: GoAdapter,
             generic: GenericFallbackAdapter,
         }
     }
 
     pub fn as_slice(&self) -> Vec<&dyn LanguageAdapter> {
-        vec![&self.rust, &self.ts, &self.generic]
+        vec![&self.rust, &self.ts, &self.python, &self.go, &self.generic]
     }
 }

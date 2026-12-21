@@ -1,0 +1,115 @@
+pub mod go_ast_extractor;
+pub mod go_command_builder;
+pub mod go_import_resolver;
+pub mod go_safety_rules;
+pub mod go_workspace;
+
+use crate::go_ast_extractor::extract_go_fragment;
+use crate::go_command_builder::build_go_test_commands;
+use crate::go_workspace::detect_go_workspaces;
+use cutline_core::adapter_contract::{AdapterError, AdapterMatch, ExecSpec, LanguageAdapter};
+use cutline_core::cutline_config::CutlineConfig;
+use cutline_core::graph_ir::{FileFragment, TestUnit};
+use cutline_core::identifiers::RepoRelPath;
+use std::path::Path;
+
+pub struct GoAdapter;
+
+impl LanguageAdapter for GoAdapter {
+    fn id(&self) -> &'static str {
+        "go"
+    }
+
+    fn detect(&self, repo_root: &Path) -> Result<Vec<AdapterMatch>, AdapterError> {
+        detect_go_workspaces(repo_root)
+    }
+
+    fn owns_file(&self, path: &RepoRelPath) -> bool {
+        let name = path.file_name().unwrap_or("");
+        path.extension() == Some("go")
+            || matches!(name, "go.mod" | "go.sum" | "go.work" | "go.work.sum")
+    }
+
+    fn extract_fragment(
+        &self,
+        repo_root: &Path,
+        workspace: &AdapterMatch,
+        path: &RepoRelPath,
+        source: &[u8],
+    ) -> Result<FileFragment, AdapterError> {
+        extract_go_fragment(repo_root, workspace, path, source)
+    }
+
+    fn build_run_command(
+        &self,
+        workspace: &AdapterMatch,
+        selected_tests: &[TestUnit],
+        all_workspace_tests: &[TestUnit],
+        run_all: bool,
+        config: &CutlineConfig,
+    ) -> Result<Vec<ExecSpec>, AdapterError> {
+        build_go_test_commands(
+            workspace,
+            selected_tests,
+            all_workspace_tests,
+            run_all,
+            config,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cutline_core::graph_ir::SafetyTrigger;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn resolves_go_module_packages_and_init_safety() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("pkg/math")).unwrap();
+        fs::create_dir_all(dir.path().join("pkg/api")).unwrap();
+        fs::write(
+            dir.path().join("go.mod"),
+            "module example.com/demo\n\ngo 1.24\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("pkg/math/math.go"),
+            "package math\n\nfunc Square(x int) int { return x * x }\n",
+        )
+        .unwrap();
+        let api_src = b"package api\n\nimport \"example.com/demo/pkg/math\"\n\nfunc Compute(x int) int { return math.Square(x) }\n";
+        fs::write(dir.path().join("pkg/api/api.go"), api_src).unwrap();
+        let init_src = b"package api\n\nfunc init() {}\n";
+        fs::write(dir.path().join("pkg/api/init.go"), init_src).unwrap();
+
+        let adapter = GoAdapter;
+        let matches = adapter.detect(dir.path()).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(
+            matches[0].metadata.get("module_path").map(String::as_str),
+            Some("example.com/demo")
+        );
+
+        let api_path = RepoRelPath::parse("pkg/api/api.go").unwrap();
+        let api_frag = adapter
+            .extract_fragment(dir.path(), &matches[0], &api_path, api_src)
+            .unwrap();
+        assert!(api_frag.imports.iter().any(|e| {
+            e.target_path
+                .as_ref()
+                .is_some_and(|p| p.as_str() == "pkg/math/math.go")
+        }));
+
+        let init_path = RepoRelPath::parse("pkg/api/init.go").unwrap();
+        let init_frag = adapter
+            .extract_fragment(dir.path(), &matches[0], &init_path, init_src)
+            .unwrap();
+        assert!(matches!(
+            init_frag.safety_triggers.first(),
+            Some(SafetyTrigger::DirectoryInvalidation { directory, .. }) if directory.as_str() == "pkg/api"
+        ));
+    }
+}

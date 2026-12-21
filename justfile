@@ -18,7 +18,7 @@ arch-check:
         echo "ERROR: cutline-tia must never depend on Tree-sitter grammars or language adapters"; \
         exit 1; \
     fi
-    @for crate in cutline-adapter-rust cutline-adapter-ts cutline-adapter-generic; do \
+    @for crate in cutline-adapter-rust cutline-adapter-ts cutline-adapter-python cutline-adapter-go cutline-adapter-generic; do \
         if cargo tree -p "$crate" --edges normal 2>/dev/null | grep -E "cutline-tia|cutline-cli"; then \
             echo "ERROR: $crate must depend only on cutline-core"; \
             exit 1; \

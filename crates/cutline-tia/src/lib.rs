@@ -329,6 +329,32 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
         });
     }
 
+    for extra_dir in boundary.extra_tainted_directories {
+        let dir_prefix = if extra_dir.is_root_marker() {
+            String::new()
+        } else {
+            format!("{}/", extra_dir.as_str())
+        };
+        let matching_paths: Vec<RepoRelPath> = graph
+            .fragments
+            .keys()
+            .filter(|p| {
+                dir_prefix.is_empty()
+                    || p.as_str() == extra_dir.as_str()
+                    || p.as_str().starts_with(&dir_prefix)
+            })
+            .cloned()
+            .collect();
+        for path in matching_paths {
+            seeds.push(ImpactSeed {
+                path,
+                taint: FileTaint::WholeFile,
+                intra_file_only_symbols: None,
+                reason: format!("adapter directory-scope invalidation ({extra_dir})"),
+            });
+        }
+    }
+
     // 7. Run symbol-aware reverse transitive closure (+ optional Gen 2 coverage union) + merge package fallbacks.
     let mut blast = compute_blast_radius_with_coverage(&graph, &seeds, coverage_index.as_ref());
     let fallback_packages = boundary.fallback_packages;

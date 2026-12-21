@@ -10,6 +10,7 @@ pub struct BoundaryOutcome {
     pub fallback_packages: BTreeSet<PackageId>,
     pub package_fallback_reasons: Vec<FallbackReason>,
     pub extra_tainted_files: BTreeSet<RepoRelPath>,
+    pub extra_tainted_directories: BTreeSet<RepoRelPath>,
 }
 
 /// Evaluates `SafetyTrigger`s emitted by adapters as well as cross-language shared schema files
@@ -51,6 +52,9 @@ pub fn evaluate_boundaries(
                 }
                 SafetyTrigger::FileInvalidation { path, .. } => {
                     outcome.extra_tainted_files.insert(path.clone());
+                }
+                SafetyTrigger::DirectoryInvalidation { directory, .. } => {
+                    outcome.extra_tainted_directories.insert(directory.clone());
                 }
                 SafetyTrigger::CrossLanguageBoundary {
                     boundary,

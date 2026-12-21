@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
 use cutline_adapter_generic::GenericFallbackAdapter;
+use cutline_adapter_go::GoAdapter;
+use cutline_adapter_python::PythonAdapter;
 use cutline_adapter_rust::RustAdapter;
 use cutline_adapter_ts::TypeScriptAdapter;
 use cutline_core::adapter_contract::LanguageAdapter;
@@ -611,4 +613,208 @@ mod tests {
     assert_eq!(plan.mode, SelectionMode::Selected);
     assert_eq!(plan.selected_tests.len(), 1);
     assert_eq!(plan.selected_tests[0].filter_token, "tests::test_add_one");
+}
+
+#[test]
+fn m1_and_m2_python_barrel_conftest_subtree_and_importlib_fail_closed() {
+    let dir = tempdir().unwrap();
+    init_git_repo(dir.path());
+    fs::create_dir_all(dir.path().join("src/calc")).unwrap();
+    fs::create_dir_all(dir.path().join("tests/sub")).unwrap();
+    fs::create_dir_all(dir.path().join("tests/other")).unwrap();
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"calc\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/calc/__init__.py"),
+        "from .ops import square, cube\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/calc/ops.py"),
+        "def square(x):\n    return x * x\n\ndef cube(x):\n    return x * x * x\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/sub/conftest.py"),
+        "import pytest\n\n@pytest.fixture(autouse=True)\ndef seed():\n    return 1\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/sub/test_square.py"),
+        "from calc import square\n\ndef test_square():\n    assert square(3) == 9\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/other/test_cube.py"),
+        "from calc import cube\n\ndef test_cube():\n    assert cube(2) == 8\n",
+    )
+    .unwrap();
+    let base = commit_all(dir.path(), "base");
+
+    let py = PythonAdapter;
+    let generic = GenericFallbackAdapter;
+    let adapters: Vec<&dyn LanguageAdapter> = vec![&py, &generic];
+    let cfg = CutlineConfig::default();
+
+    // M2a: Edit `square` via `__init__.py` barrel -> selects only `test_square.py`, skips `test_cube.py`
+    fs::write(
+        dir.path().join("src/calc/ops.py"),
+        "def square(x):\n    return x * x + 1\n\ndef cube(x):\n    return x * x * x\n",
+    )
+    .unwrap();
+    let sq_rev = commit_all(dir.path(), "edit square");
+    let sq_plan = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &base,
+        head_rev: &sq_rev,
+        cache_path: None,
+        update_cache: false,
+        package_filter: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(sq_plan.mode, SelectionMode::Selected);
+    assert_eq!(sq_plan.selected_tests.len(), 1);
+    assert_eq!(
+        sq_plan.selected_tests[0].file.as_str(),
+        "tests/sub/test_square.py"
+    );
+
+    // M1: Edit `tests/sub/conftest.py` -> selects only tests under `tests/sub/**`, skips `tests/other/**`
+    fs::write(
+        dir.path().join("tests/sub/conftest.py"),
+        "import pytest\n\n@pytest.fixture(autouse=True)\ndef seed():\n    return 2\n",
+    )
+    .unwrap();
+    let conf_rev = commit_all(dir.path(), "edit conftest");
+    let conf_plan = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &sq_rev,
+        head_rev: &conf_rev,
+        cache_path: None,
+        update_cache: false,
+        package_filter: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(conf_plan.mode, SelectionMode::Selected);
+    assert_eq!(conf_plan.selected_tests.len(), 1);
+    assert_eq!(
+        conf_plan.selected_tests[0].file.as_str(),
+        "tests/sub/test_square.py"
+    );
+
+    // M2b: Introduce `importlib.import_module` -> fails closed to PackageFallback (runs all tests)
+    fs::write(
+        dir.path().join("src/calc/ops.py"),
+        "import importlib\ndef square(x):\n    importlib.import_module('calc')\n    return x * x\n\ndef cube(x):\n    return x * x * x\n",
+    )
+    .unwrap();
+    let dyn_rev = commit_all(dir.path(), "add importlib");
+    let dyn_plan = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &conf_rev,
+        head_rev: &dyn_rev,
+        cache_path: None,
+        update_cache: false,
+        package_filter: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(dyn_plan.mode, SelectionMode::PackageFallback);
+    assert_eq!(dyn_plan.selected_tests.len(), 2);
+}
+
+#[test]
+fn m3_go_packages_and_init_fail_closed() {
+    let dir = tempdir().unwrap();
+    init_git_repo(dir.path());
+    fs::create_dir_all(dir.path().join("pkg/math")).unwrap();
+    fs::create_dir_all(dir.path().join("pkg/api")).unwrap();
+    fs::create_dir_all(dir.path().join("pkg/unrelated")).unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/cutline-demo\n\ngo 1.24\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("pkg/math/math.go"),
+        "package math\n\nfunc Square(x int) int { return x * x }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("pkg/math/math_test.go"),
+        "package math\n\nimport \"testing\"\n\nfunc TestSquare(t *testing.T) { if Square(3) != 9 { t.Fail() } }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("pkg/api/api.go"),
+        "package api\n\nimport \"example.com/cutline-demo/pkg/math\"\n\nfunc Handle(x int) int { return math.Square(x) }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("pkg/api/api_test.go"),
+        "package api\n\nimport \"testing\"\n\nfunc TestHandle(t *testing.T) { if Handle(2) != 4 { t.Fail() } }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("pkg/unrelated/other.go"),
+        "package unrelated\n\nfunc Ping() string { return \"pong\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("pkg/unrelated/other_test.go"),
+        "package unrelated\n\nimport \"testing\"\n\nfunc TestPing(t *testing.T) { if Ping() != \"pong\" { t.Fail() } }\n",
+    )
+    .unwrap();
+    let base = commit_all(dir.path(), "base");
+
+    let go = GoAdapter;
+    let generic = GenericFallbackAdapter;
+    let adapters: Vec<&dyn LanguageAdapter> = vec![&go, &generic];
+    let cfg = CutlineConfig::default();
+
+    // Edit `pkg/math/math.go` -> runs `pkg/math` + `pkg/api`, skips `pkg/unrelated`
+    fs::write(
+        dir.path().join("pkg/math/math.go"),
+        "package math\n\nfunc Square(x int) int { return x * x + 0 }\n",
+    )
+    .unwrap();
+    let edit_rev = commit_all(dir.path(), "edit math");
+    let plan = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &base,
+        head_rev: &edit_rev,
+        cache_path: None,
+        update_cache: false,
+        package_filter: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(plan.mode, SelectionMode::Selected);
+    let files: std::collections::BTreeSet<&str> = plan
+        .selected_tests
+        .iter()
+        .map(|t| t.file.as_str())
+        .collect();
+    assert!(files.contains("pkg/math/math_test.go"));
+    assert!(files.contains("pkg/api/api_test.go"));
+    assert!(!files.contains("pkg/unrelated/other_test.go"));
+
+    // Verify generated `go test` command actually runs and passes on real Go toolchain!
+    assert_eq!(plan.commands.len(), 1);
+    assert_eq!(plan.commands[0].program, "go");
+    let status = Command::new(&plan.commands[0].program)
+        .args(&plan.commands[0].args)
+        .current_dir(dir.path())
+        .status()
+        .unwrap();
+    assert!(status.success(), "generated go test command must pass");
 }

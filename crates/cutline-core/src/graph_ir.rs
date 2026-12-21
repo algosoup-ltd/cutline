@@ -81,6 +81,10 @@ pub enum SafetyTrigger {
         path: RepoRelPath,
         reason: String,
     },
+    DirectoryInvalidation {
+        directory: RepoRelPath,
+        reason: String,
+    },
     CrossLanguageBoundary {
         boundary: String,
         target_packages: Vec<PackageId>,
