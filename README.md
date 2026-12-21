@@ -4,7 +4,7 @@
 
 Cutline is a single-binary Rust CLI (`cutline`) and thin GitHub Action that cuts pull-request CI time **inside standard GitHub Actions** with zero external servers, zero hosted SaaS billing, and zero build-system rewrites. Every capability ships as an **independently toggleable, language-agnostic module** backed by thin pluggable language adapters and cached repository state in `actions/cache`.
 
-> **Status:** Day-0 specification and tracking baseline (`README.md` + modular issues `#1`–`#11`). Phase 1 implementation (`cutline tia` + core adapters + 5-repo replay benchmark) has not started yet.
+> **Status:** Phase 1A Proof of Concept (`cutline-core`, `cutline-tia`, `cutline-adapter-{rust,ts,generic}`, `cutline-cli`, and live PoC replay harness) implemented on `feat/poc-tia-engine` and verified end-to-end against `immich-app/immich` (`web:unit`) and Cutline's own Rust workspace. Phase 1B (`adapter-python`, `adapter-go`, 5-repo replay `#4`, GHA Action `#5`) is next.
 
 ---
 
@@ -74,7 +74,7 @@ flowchart LR
 
 | Command | Standalone Purpose | Status |
 |---|---|---|
-| `cutline tia` | Compute symbol/file blast radius for `base..head` and emit/run the minimal safe affected test set | Planned (Phase 1 MVP) |
+| `cutline tia` | Compute symbol/file blast radius for `base..head` and emit/run the minimal safe affected test set | PoC Verified (Phase 1A) |
 | `cutline shard` | Partition a test set across `N` (or `auto`) parallel runners using historical timings via LPT bin-packing | Planned (Phase 2) |
 | `cutline matrix` | Run `2^k` empirical ablations (`baseline`, `tia`, `shard`, `tia + shard`) on historical PRs to measure recall & speedup | Planned (Phase 2b) |
 | `cutline filter` | Reorder tests fail-first by historical failure rate/recency/duration and guard known flakes | Planned (Phase 3) |

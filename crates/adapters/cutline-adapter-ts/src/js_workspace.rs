@@ -122,6 +122,9 @@ fn inspect_package_json(
         if let Some(include_globs) = extract_vitest_include_globs(dir, &config_arg) {
             metadata.insert("test_include_globs".to_owned(), include_globs.join(";"));
         }
+        if let Some(setup_files) = extract_vitest_setup_files(dir, &config_arg) {
+            metadata.insert("setup_files".to_owned(), setup_files.join(";"));
+        }
         metadata.insert("runner_config".to_owned(), config_arg);
     } else {
         for default_cfg in [
@@ -129,21 +132,48 @@ fn inspect_package_json(
             "vitest.config.mts",
             "vitest.config.mjs",
             "vitest.config.js",
+            "vite.config.ts",
+            "vite.config.mts",
+            "vite.config.mjs",
+            "vite.config.js",
         ] {
             if let Some(include_globs) = extract_vitest_include_globs(dir, default_cfg) {
                 metadata.insert("test_include_globs".to_owned(), include_globs.join(";"));
+                if let Some(setup_files) = extract_vitest_setup_files(dir, default_cfg) {
+                    metadata.insert("setup_files".to_owned(), setup_files.join(";"));
+                }
                 break;
             }
         }
     }
 
+    let mut path_pairs: Vec<String> = Vec::new();
     if let Some((base_url, paths_encoded)) = load_tsconfig_paths(dir) {
         if let Some(base) = base_url {
             metadata.insert("tsconfig_base_url".to_owned(), base);
         }
         if !paths_encoded.is_empty() {
-            metadata.insert("tsconfig_paths".to_owned(), paths_encoded);
+            path_pairs.extend(paths_encoded.split(';').map(ToOwned::to_owned));
         }
+    }
+
+    // Standard Node.js package.json `"imports"` subpath mappings (e.g. `"#lib/*": "./src/lib/*"`)
+    if let Some(imports_obj) = val.get("imports").and_then(|v| v.as_object()) {
+        for (alias, target) in imports_obj {
+            if let Some(target_str) = target.as_str() {
+                path_pairs.push(format!("{alias}={target_str}"));
+            }
+        }
+    }
+
+    // Standard SvelteKit `$lib` alias when `@sveltejs/kit` is a dependency
+    if has_dep("@sveltejs/kit") && dir.join("src/lib").is_dir() {
+        path_pairs.push("$lib/*=./src/lib/*".to_owned());
+        path_pairs.push("$lib=./src/lib/index".to_owned());
+    }
+
+    if !path_pairs.is_empty() {
+        metadata.insert("tsconfig_paths".to_owned(), path_pairs.join(";"));
     }
 
     Ok(Some(AdapterMatch {
@@ -191,18 +221,55 @@ fn extract_vitest_include_globs(dir: &Path, config_rel: &str) -> Option<Vec<Stri
         Some(cov_idx) => &after_test[..cov_idx],
         None => after_test,
     };
-    let inc_idx = scope.find("include:")?;
-    let after_inc = &scope[inc_idx..];
-    let open = after_inc.find('[')?;
-    let close = after_inc[open..].find(']')?;
-    let inner = &after_inc[open + 1..open + close];
-    let globs: Vec<String> = inner
-        .split(',')
-        .map(|s| s.trim().trim_matches(|c| matches!(c, '\'' | '"' | '`')))
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-    if globs.is_empty() { None } else { Some(globs) }
+    extract_js_string_array_prop(scope, "include:")
+}
+
+fn extract_vitest_setup_files(dir: &Path, config_rel: &str) -> Option<Vec<String>> {
+    let raw = fs::read_to_string(dir.join(config_rel)).ok()?;
+    let test_idx = raw.find("test:")?;
+    extract_js_string_array_prop(&raw[test_idx..], "setupFiles:")
+}
+
+fn extract_js_string_array_prop(scope: &str, key: &str) -> Option<Vec<String>> {
+    let key_idx = scope.find(key)?;
+    let after_key = &scope[key_idx..];
+    let open = after_key.find('[')?;
+    let close = after_key[open..].find(']')?;
+    let inner = &after_key[open + 1..open + close];
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut brace_depth = 0usize;
+    for ch in inner.chars() {
+        match ch {
+            '{' => {
+                brace_depth += 1;
+                current.push(ch);
+            }
+            '}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ',' if brace_depth == 0 => {
+                let cleaned = current
+                    .trim()
+                    .trim_matches(|c| matches!(c, '\'' | '"' | '`'))
+                    .trim_start_matches("./");
+                if !cleaned.is_empty() {
+                    items.push(cleaned.to_owned());
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    let cleaned = current
+        .trim()
+        .trim_matches(|c| matches!(c, '\'' | '"' | '`'))
+        .trim_start_matches("./");
+    if !cleaned.is_empty() {
+        items.push(cleaned.to_owned());
+    }
+    if items.is_empty() { None } else { Some(items) }
 }
 
 /// Parses `tsconfig.json` (tolerating JSONC `//` comments and trailing commas) for `baseUrl` & `paths`.

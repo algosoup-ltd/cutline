@@ -165,10 +165,16 @@ pub fn compute_blast_radius(graph: &DependencyGraph, seeds: &[ImpactSeed]) -> Bl
             }
         }
 
-        // Propagate along reverse import edges.
+        // Propagate along reverse import edges using cross-file symbol-level closure.
         if let Some(links) = graph.reverse_importers.get(&current_path) {
             for link in links {
-                let propagated = propagate_across_edge(&current_taint, &link.edge);
+                let propagated = propagate_across_edge(
+                    graph,
+                    &current_path,
+                    &current_taint,
+                    &link.importer_path,
+                    &link.edge,
+                );
                 if let Some(next_taint) = propagated {
                     let mut next_hops = hops.clone();
                     next_hops.push(link.importer_path.as_str().to_owned());
@@ -190,11 +196,23 @@ pub fn compute_blast_radius(graph: &DependencyGraph, seeds: &[ImpactSeed]) -> Bl
 }
 
 fn propagate_across_edge(
+    graph: &DependencyGraph,
+    _target_path: &RepoRelPath,
     target_taint: &FileTaint,
+    importer_path: &RepoRelPath,
     edge: &cutline_core::graph_ir::ImportEdge,
 ) -> Option<FileTaint> {
     match target_taint {
-        FileTaint::WholeFile => Some(FileTaint::WholeFile),
+        FileTaint::WholeFile => {
+            if edge.is_reexport {
+                return Some(FileTaint::WholeFile);
+            }
+            if edge.is_wildcard || edge.imported_names.is_empty() {
+                return Some(FileTaint::WholeFile);
+            }
+            let imported_set: BTreeSet<String> = edge.imported_names.iter().cloned().collect();
+            narrow_importer_taint(graph, importer_path, &imported_set)
+        }
         FileTaint::Symbols(tainted_names) => {
             if edge.is_reexport {
                 if edge.is_wildcard || edge.imported_names.is_empty() {
@@ -217,18 +235,70 @@ fn propagate_across_edge(
                 // Non-reexport wildcard or side-effect import conservatively taints importer.
                 Some(FileTaint::WholeFile)
             } else {
-                let matches = edge
+                let matched: BTreeSet<String> = edge
                     .imported_names
                     .iter()
-                    .any(|n| tainted_names.contains(n));
-                if matches {
-                    // Importer uses the modified symbol; conservatively taint importer's exports.
-                    Some(FileTaint::WholeFile)
-                } else {
+                    .filter(|n| tainted_names.contains(*n))
+                    .cloned()
+                    .collect();
+                if matched.is_empty() {
                     None
+                } else {
+                    narrow_importer_taint(graph, importer_path, &matched)
                 }
             }
         }
+    }
+}
+
+/// Maps a set of tainted imported names inside `importer_path` to ONLY the symbols in
+/// `importer_path` that transitively reference them (preventing unrelated sibling exports in
+/// shared utility files like `asset-utils.ts` from fanning out to the whole repository).
+///
+/// Fail-closed invariants:
+/// - Test files always receive `WholeFile` so `beforeEach`/fixture setups are never missed.
+/// - Degraded parses, files with no parsed symbols, or references from top-level statements
+///   (`from_symbol == None`) fail closed to `WholeFile`.
+fn narrow_importer_taint(
+    graph: &DependencyGraph,
+    importer_path: &RepoRelPath,
+    imported_tainted_names: &BTreeSet<String>,
+) -> Option<FileTaint> {
+    let Some(frag) = graph.fragments.get(importer_path) else {
+        return Some(FileTaint::WholeFile);
+    };
+    if frag.is_test_file || frag.parse_degraded || frag.symbols.is_empty() {
+        return Some(FileTaint::WholeFile);
+    }
+
+    // If top-level non-symbol code references a tainted import (e.g. module-level side effects
+    // or decorators outside declarations), fail closed to WholeFile.
+    let touched_top_level = frag
+        .symbol_refs
+        .iter()
+        .any(|r| r.from_symbol.is_none() && imported_tainted_names.contains(&r.target_name));
+    if touched_top_level {
+        return Some(FileTaint::WholeFile);
+    }
+
+    let affected_ids = graph.intra_file_reverse_closure(importer_path, imported_tainted_names);
+    let mut affected_exported: BTreeSet<String> = BTreeSet::new();
+    for sym in &frag.symbols {
+        if affected_ids.contains(&sym.id) && (sym.is_exported || sym.is_test) {
+            affected_exported.insert(sym.name.clone());
+        }
+    }
+
+    if affected_exported.is_empty() {
+        // Importer imported the symbol (e.g. type-only or unused in exported functions).
+        // Still check if the file itself contains inline unit tests that reference it.
+        if !frag.tests.is_empty() {
+            Some(FileTaint::Symbols(imported_tainted_names.clone()))
+        } else {
+            None
+        }
+    } else {
+        Some(FileTaint::Symbols(affected_exported))
     }
 }
 
@@ -571,5 +641,169 @@ mod tests {
             res.selected_tests.values().next().unwrap().filter_token,
             "test_square"
         );
+    }
+
+    #[test]
+    fn cross_file_symbol_propagation_stops_at_unrelated_sibling_exports() {
+        // Mirrors real Immich web topology:
+        // `layout.ts` (updateGeometry) -> `utils.ts` (usesManager vs getRatio) -> `ratio.spec.ts` (imports only getRatio)
+        // Editing `updateGeometry` must select `manager.spec.ts` and NOT `ratio.spec.ts`.
+        let layout = RepoRelPath::parse("src/layout.ts").unwrap();
+        let utils = RepoRelPath::parse("src/utils.ts").unwrap();
+        let mgr_spec = RepoRelPath::parse("src/manager.spec.ts").unwrap();
+        let ratio_spec = RepoRelPath::parse("src/ratio.spec.ts").unwrap();
+        let pkg = PackageId::new("web");
+
+        let uses_mgr_id = SymbolId::new(&utils, "usesManager");
+        let get_ratio_id = SymbolId::new(&utils, "getRatio");
+
+        let mut fragments = BTreeMap::new();
+        fragments.insert(
+            layout.clone(),
+            FileFragment {
+                path: layout.clone(),
+                package: pkg.clone(),
+                language: "ts".to_owned(),
+                file_hash: ContentHash::hash_bytes(b"layout"),
+                top_level_hash: ContentHash::hash_bytes(b""),
+                is_test_file: false,
+                symbols: vec![SymbolDecl {
+                    id: SymbolId::new(&layout, "updateGeometry"),
+                    name: "updateGeometry".to_owned(),
+                    kind: SymbolKind::Function,
+                    ast_body_hash: ContentHash::hash_bytes(b"v2"),
+                    is_exported: true,
+                    is_test: false,
+                    start_line: 1,
+                    end_line: 5,
+                }],
+                tests: vec![],
+                imports: vec![],
+                symbol_refs: vec![],
+                safety_triggers: vec![],
+                parse_degraded: false,
+            },
+        );
+        fragments.insert(
+            utils.clone(),
+            FileFragment {
+                path: utils.clone(),
+                package: pkg.clone(),
+                language: "ts".to_owned(),
+                file_hash: ContentHash::hash_bytes(b"utils"),
+                top_level_hash: ContentHash::hash_bytes(b""),
+                is_test_file: false,
+                symbols: vec![
+                    SymbolDecl {
+                        id: uses_mgr_id.clone(),
+                        name: "usesManager".to_owned(),
+                        kind: SymbolKind::Function,
+                        ast_body_hash: ContentHash::hash_bytes(b"u1"),
+                        is_exported: true,
+                        is_test: false,
+                        start_line: 1,
+                        end_line: 3,
+                    },
+                    SymbolDecl {
+                        id: get_ratio_id,
+                        name: "getRatio".to_owned(),
+                        kind: SymbolKind::Function,
+                        ast_body_hash: ContentHash::hash_bytes(b"u2"),
+                        is_exported: true,
+                        is_test: false,
+                        start_line: 5,
+                        end_line: 7,
+                    },
+                ],
+                tests: vec![],
+                imports: vec![ImportEdge {
+                    target_path: Some(layout.clone()),
+                    raw_specifier: "./layout".to_owned(),
+                    imported_names: vec!["updateGeometry".to_owned()],
+                    is_wildcard: false,
+                    is_reexport: false,
+                    is_unresolved: false,
+                }],
+                symbol_refs: vec![SymbolRef {
+                    from_symbol: Some(uses_mgr_id),
+                    target_name: "updateGeometry".to_owned(),
+                }],
+                safety_triggers: vec![],
+                parse_degraded: false,
+            },
+        );
+        fragments.insert(
+            mgr_spec.clone(),
+            FileFragment {
+                path: mgr_spec.clone(),
+                package: pkg.clone(),
+                language: "ts".to_owned(),
+                file_hash: ContentHash::hash_bytes(b"ms"),
+                top_level_hash: ContentHash::hash_bytes(b""),
+                is_test_file: true,
+                symbols: vec![],
+                tests: vec![TestUnit {
+                    id: TestId::new("ts", &mgr_spec, "usesManager works"),
+                    adapter: "ts".to_owned(),
+                    package: pkg.clone(),
+                    file: mgr_spec.clone(),
+                    symbol_name: None,
+                    filter_token: "usesManager works".to_owned(),
+                }],
+                imports: vec![ImportEdge {
+                    target_path: Some(utils.clone()),
+                    raw_specifier: "./utils".to_owned(),
+                    imported_names: vec!["usesManager".to_owned()],
+                    is_wildcard: false,
+                    is_reexport: false,
+                    is_unresolved: false,
+                }],
+                symbol_refs: vec![],
+                safety_triggers: vec![],
+                parse_degraded: false,
+            },
+        );
+        fragments.insert(
+            ratio_spec.clone(),
+            FileFragment {
+                path: ratio_spec.clone(),
+                package: pkg.clone(),
+                language: "ts".to_owned(),
+                file_hash: ContentHash::hash_bytes(b"rs"),
+                top_level_hash: ContentHash::hash_bytes(b""),
+                is_test_file: true,
+                symbols: vec![],
+                tests: vec![TestUnit {
+                    id: TestId::new("ts", &ratio_spec, "getRatio works"),
+                    adapter: "ts".to_owned(),
+                    package: pkg,
+                    file: ratio_spec.clone(),
+                    symbol_name: None,
+                    filter_token: "getRatio works".to_owned(),
+                }],
+                imports: vec![ImportEdge {
+                    target_path: Some(utils),
+                    raw_specifier: "./utils".to_owned(),
+                    imported_names: vec!["getRatio".to_owned()],
+                    is_wildcard: false,
+                    is_reexport: false,
+                    is_unresolved: false,
+                }],
+                symbol_refs: vec![],
+                safety_triggers: vec![],
+                parse_degraded: false,
+            },
+        );
+
+        let graph = DependencyGraph::from_fragments(fragments);
+        let seeds = vec![ImpactSeed {
+            path: layout,
+            taint: FileTaint::Symbols(BTreeSet::from(["updateGeometry".to_owned()])),
+            intra_file_only_symbols: None,
+            reason: "updateGeometry modified".to_owned(),
+        }];
+        let res = compute_blast_radius(&graph, &seeds);
+        assert_eq!(res.selected_tests.len(), 1);
+        assert!(res.selected_tests.values().any(|t| t.file == mgr_spec));
     }
 }

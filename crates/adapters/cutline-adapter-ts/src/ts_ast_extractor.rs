@@ -153,8 +153,17 @@ fn walk_top_level<'a>(root: Node<'a>, ctx: &mut TsExtractCtx<'a>) {
             }
             _ => {
                 // Any non-declaration top-level statement (side-effects, `describe(...)`, etc.)
-                // goes into `top_level_hash` so editing it marks the file semantically changed.
+                // goes into `top_level_hash` AND records `from_symbol: None` identifier refs so
+                // top-level side effects using an imported symbol fail closed to WholeFile.
                 collect_non_comment_tokens(node, ctx.source, &mut ctx.top_level_tokens);
+                let mut seen = BTreeSet::new();
+                collect_ts_idents_walk(node, ctx.source, &mut seen);
+                for target_name in seen {
+                    ctx.symbol_refs.push(SymbolRef {
+                        from_symbol: None,
+                        target_name,
+                    });
+                }
             }
         }
     }
@@ -224,6 +233,10 @@ fn collect_import_clause_names(
                         && let Some(name_node) = spec.child_by_field_name("name")
                     {
                         names.push(node_text(name_node, source).to_owned());
+                        // Also record local alias (`import { Foo as Bar }`) so intra-file refs match.
+                        if let Some(alias_node) = spec.child_by_field_name("alias") {
+                            names.push(node_text(alias_node, source).to_owned());
+                        }
                     }
                 }
             }

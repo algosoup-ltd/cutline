@@ -33,6 +33,7 @@ impl LanguageAdapter for TypeScriptAdapter {
             name,
             "package.json" | "tsconfig.json" | "tsconfig.build.json" | "tsconfig.spec.json"
         ) || name.starts_with("vitest.config.")
+            || name.starts_with("vite.config.")
             || name.starts_with("jest.config.")
     }
 

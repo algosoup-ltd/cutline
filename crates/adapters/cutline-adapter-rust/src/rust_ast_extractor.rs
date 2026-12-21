@@ -247,7 +247,7 @@ fn extract_items_in_scope<'a>(
             "use_declaration" => {
                 let is_reexport = has_pub_visibility(node, ctx.source);
                 let raw_use = node_text(node, ctx.source);
-                extract_rust_use_edges(raw_use, is_reexport, ctx);
+                extract_rust_use_edges(raw_use, mod_prefix, is_reexport, ctx);
             }
             "inner_attribute_item" | "macro_invocation" | "extern_crate_declaration" => {
                 for a in &attrs {
@@ -264,7 +264,12 @@ fn extract_items_in_scope<'a>(
     }
 }
 
-fn extract_rust_use_edges(raw_use: &str, is_reexport: bool, ctx: &mut ExtractContext<'_>) {
+fn extract_rust_use_edges(
+    raw_use: &str,
+    mod_prefix: &[String],
+    is_reexport: bool,
+    ctx: &mut ExtractContext<'_>,
+) {
     let trimmed = raw_use
         .trim()
         .trim_start_matches("pub")
@@ -281,6 +286,12 @@ fn extract_rust_use_edges(raw_use: &str, is_reexport: bool, ctx: &mut ExtractCon
         return;
     };
     let second = segments.next().map(str::trim);
+
+    // Inside an inline module (e.g. `#[cfg(test)] mod tests { use super::*; }`), `super` refers
+    // to the enclosing file itself rather than the crate's parent `lib.rs`.
+    if first == "super" && !mod_prefix.is_empty() {
+        return;
+    }
 
     let (base_dir, lookup_mod) = match first {
         "crate" => (crate_src_dir(ctx.workspace), second),

@@ -122,5 +122,6 @@ mod tests {
                     .as_str()
                     .contains("test_square")
         }));
+        assert!(f1.imports.is_empty());
     }
 }

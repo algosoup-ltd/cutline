@@ -1,0 +1,54 @@
+{
+  "repository": "immich-app/immich",
+  "suite": "web:unit (vitest run \u2014 93 spec files, ~1,099 headless browser tests)",
+  "cases": [
+    {
+      "name": "Failing Regression Replay (pre-#34168 bug in layout-support.svelte.ts, 0 test files touched)",
+      "pr_number": 34168,
+      "title": "replay: pre-#34168 timeline layout bug (1 production line changed, 0 spec files touched)",
+      "expected_status": "fail",
+      "package": "web",
+      "base_sha": "84e0dfc23b3afd89b6cb6a6e329640303d88d865",
+      "head_sha": "f253101f50083c5952534bb8077a167c8d71428e",
+      "baseline_cwd": "web",
+      "baseline_cmd": [
+        "pnpm",
+        "exec",
+        "vitest",
+        "run"
+      ]
+    },
+    {
+      "name": "Passing Localised PR (#34168 timeline unclickable fix)",
+      "pr_number": 34168,
+      "title": "fix(web): timeline unclickable after closing viewer (#34168)",
+      "expected_status": "pass",
+      "package": "web",
+      "base_sha": "b33e5dbd303bb0f04405978362b09d2da91e9e25",
+      "head_sha": "84e0dfc23b3afd89b6cb6a6e329640303d88d865",
+      "baseline_cwd": "web",
+      "baseline_cmd": [
+        "pnpm",
+        "exec",
+        "vitest",
+        "run"
+      ]
+    },
+    {
+      "name": "Passing Global-Helper PR (#34127 server error message truncation)",
+      "pr_number": 34127,
+      "title": "fix(web): server error message truncation (#34127)",
+      "expected_status": "pass",
+      "package": "web",
+      "base_sha": "00a031ff91a4fd135e04304ef485f4271e8efaf7",
+      "head_sha": "154c3bc77166e51e6d2008dd567b850e41348d06",
+      "baseline_cwd": "web",
+      "baseline_cmd": [
+        "pnpm",
+        "exec",
+        "vitest",
+        "run"
+      ]
+    }
+  ]
+}
