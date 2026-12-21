@@ -23,12 +23,26 @@ pub fn evaluate_boundaries(
 
     for fragment in changed_fragments {
         if fragment.parse_degraded {
-            outcome.fallback_packages.insert(fragment.package.clone());
-            outcome
-                .package_fallback_reasons
-                .push(FallbackReason::ParseDegraded {
-                    path: fragment.path.clone(),
-                });
+            if fragment.is_test_file {
+                // A syntax/grammar quirk inside a leaf test file cannot affect unrelated packages;
+                // fail closed to that test file (and its package directory in Go).
+                if fragment.language == "go" {
+                    let dir = fragment
+                        .path
+                        .parent_dir()
+                        .unwrap_or_else(RepoRelPath::repo_root_marker);
+                    outcome.extra_tainted_directories.insert(dir);
+                } else {
+                    outcome.extra_tainted_files.insert(fragment.path.clone());
+                }
+            } else {
+                outcome.fallback_packages.insert(fragment.package.clone());
+                outcome
+                    .package_fallback_reasons
+                    .push(FallbackReason::ParseDegraded {
+                        path: fragment.path.clone(),
+                    });
+            }
         }
 
         for trigger in &fragment.safety_triggers {

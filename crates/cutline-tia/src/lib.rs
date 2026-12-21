@@ -281,6 +281,18 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
     // Apply head delta to cached graph so traversal sees new imports/tests accurately.
     if cache_was_hit && (!updated_fragments.is_empty() || !deleted_paths.is_empty()) {
         graph.apply_delta(updated_fragments, &deleted_paths);
+        if req.update_cache
+            && let Some(ref cache_path) = req.cache_path
+        {
+            let refreshed = GraphSnapshot {
+                schema_version: SNAPSHOT_SCHEMA_VERSION,
+                git_rev: resolved_head.clone(),
+                workspaces: workspaces.clone(),
+                fragments: graph.fragments.clone(),
+                coverage_index: coverage_index.clone(),
+            };
+            let _ = SnapshotStore::save(cache_path, &refreshed);
+        }
     }
 
     // 6. Evaluate adapter safety triggers & cross-language boundaries.

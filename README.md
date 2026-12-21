@@ -4,7 +4,7 @@
 
 Cutline is a single-binary Rust CLI (`cutline`) and thin GitHub Action that cuts pull-request CI time **inside standard GitHub Actions** with zero external servers, zero hosted SaaS billing, and zero build-system rewrites. Every capability ships as an **independently toggleable, language-agnostic module** backed by thin pluggable language adapters and cached repository state in `actions/cache`.
 
-> **Status:** Phase 1A Proof of Concept (`cutline-core`, `cutline-tia`, `cutline-adapter-{rust,ts,generic}`, `cutline-cli`, and live PoC replay harness) implemented on `feat/poc-tia-engine` and verified end-to-end against `immich-app/immich` (`web:unit`) and Cutline's own Rust workspace. Phase 1B (`adapter-python`, `adapter-go`, 5-repo replay `#4`, GHA Action `#5`) is next.
+> **Status:** Phase 1B MVP implemented and empirically verified on `feat/poc-tia-engine` (PR `#12`): `cutline tia`, standalone `cutline shard`, `cutline timings ingest`, all 4 core adapters (`rust`, `ts`, `python`, `go` + `generic`), drop-in `action.yml` (verified live on GitHub Actions `ubuntu-latest`), 50-PR 5-repo polyglot replay, and live multi-minute execution across Go (`argoproj/argo-cd`), Python (`pydantic/pydantic`), TypeScript (`immich-app/immich`), and Rust (`cutline`).
 
 ---
 
@@ -70,13 +70,14 @@ flowchart LR
 
 ---
 
-## Target CLI Surface (Planned)
+## Target CLI Surface
 
 | Command | Standalone Purpose | Status |
 |---|---|---|
-| `cutline tia` | Compute symbol/file blast radius for `base..head` and emit/run the minimal safe affected test set | PoC Verified (Phase 1A) |
-| `cutline shard` | Partition a test set across `N` (or `auto`) parallel runners using historical timings via LPT bin-packing | Planned (Phase 2) |
-| `cutline matrix` | Run `2^k` empirical ablations (`baseline`, `tia`, `shard`, `tia + shard`) on historical PRs to measure recall & speedup | Planned (Phase 2b) |
+| `cutline tia` | Compute symbol/file blast radius for `merge-base..head` and emit/run the minimal safe affected test set | Implemented & Verified (Phase 1B MVP) |
+| `cutline shard` | Partition a test set across `N` (or `auto`) parallel runners using historical EWMA timings via LPT bin-packing | Implemented & Verified (Phase 1B MVP) |
+| `cutline timings ingest` | Ingest JUnit XML, CTRF JSON, or `go test -json` reports into `.cutline/timings.bin.zst` | Implemented & Verified (Phase 1B MVP) |
+| `cutline matrix` | Run `2^k` empirical ablations (`baseline`, `tia`, `shard`, `tia + shard`) on historical PRs to measure recall & speedup | Planned (Phase 2) |
 | `cutline filter` | Reorder tests fail-first by historical failure rate/recency/duration and guard known flakes | Planned (Phase 3) |
 | `cutline optimise` | Inspect repo telemetry (skew, test share, language mix, diff radius) to auto-enable the winning module subset | Planned (Phase 3) |
 

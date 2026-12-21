@@ -185,7 +185,16 @@ mod tests {
                     tests: Vec::new(),
                     imports: Vec::new(),
                     symbol_refs: Vec::new(),
-                    safety_triggers: Vec::new(),
+                    safety_triggers: vec![
+                        crate::graph_ir::SafetyTrigger::PackageInvalidation {
+                            package: crate::identifiers::PackageId::new("root"),
+                            reason: "build script".to_owned(),
+                        },
+                        crate::graph_ir::SafetyTrigger::DirectoryInvalidation {
+                            directory: RepoRelPath::parse("tests").unwrap(),
+                            reason: "conftest".to_owned(),
+                        },
+                    ],
                     parse_degraded: false,
                 },
             )]),

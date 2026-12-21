@@ -67,8 +67,9 @@ pub struct TestUnit {
 }
 
 /// Adapter-emitted safety signal forcing fail-closed widening.
+/// Externally tagged (no `#[serde(tag = ...)]`) so binary `postcard` snapshots round-trip cleanly.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "scope", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum SafetyTrigger {
     GlobalInvalidation {
         reason: String,
