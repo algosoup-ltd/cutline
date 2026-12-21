@@ -1,6 +1,7 @@
 mod adapter_registry;
 mod cli_router;
 mod command_executor;
+mod shard_command;
 mod tia_command;
 
 use clap::Parser;
@@ -8,6 +9,8 @@ use cli_router::{CutlineCli, CutlineCommand};
 use cutline_core::cutline_config::CutlineConfig;
 use cutline_core::exit_codes::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE};
 use cutline_core::selection_plan::SelectionPlan;
+use cutline_core::shard_plan::ShardPlan;
+use shard_command::{run_shard_command, run_timings_command};
 use std::process::ExitCode;
 use tia_command::run_tia_command;
 
@@ -27,6 +30,8 @@ fn main() -> ExitCode {
 
     let code = match cli.command {
         CutlineCommand::Tia(args) => run_tia_command(&args),
+        CutlineCommand::Shard(args) => run_shard_command(&args),
+        CutlineCommand::Timings(args) => run_timings_command(&args),
         CutlineCommand::Schema(args) => run_schema_command(&args.target),
     };
 
@@ -36,10 +41,11 @@ fn main() -> ExitCode {
 fn run_schema_command(target: &str) -> i32 {
     let schema = match target {
         "selection-plan" => schemars::schema_for!(SelectionPlan),
+        "shard-plan" => schemars::schema_for!(ShardPlan),
         "config" => schemars::schema_for!(CutlineConfig),
         other => {
             eprintln!(
-                "error: unknown schema target '{other}' (expected 'selection-plan' or 'config')"
+                "error: unknown schema target '{other}' (expected 'selection-plan', 'shard-plan', or 'config')"
             );
             return EXIT_USAGE;
         }

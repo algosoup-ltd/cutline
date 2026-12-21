@@ -13,7 +13,11 @@ pub struct CutlineCli {
 pub enum CutlineCommand {
     /// Compute symbol/file blast radius for `base..head` and select/run minimal safe tests.
     Tia(TiaArgs),
-    /// Emit JSON schemas for Cutline's public contracts (`SelectionPlan`, `CutlineConfig`).
+    /// Partition tests across parallel runners using historical EWMA timings (LPT bin-packing).
+    Shard(ShardArgs),
+    /// Ingest JUnit XML, CTRF JSON, or `go test -json` reports into `.cutline/timings.bin.zst`.
+    Timings(TimingsArgs),
+    /// Emit JSON schemas for Cutline's public contracts (`selection-plan`, `shard-plan`, `config`).
     Schema(SchemaArgs),
 }
 
@@ -65,8 +69,99 @@ pub struct TiaArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct ShardArgs {
+    /// Path to target repository (default: current directory).
+    #[arg(long, default_value = ".")]
+    pub repo: PathBuf,
+
+    /// Optional `SelectionPlan` JSON file from `cutline tia --json` (`-` for stdin). When omitted,
+    /// discovers all workspace tests standalone without running TIA.
+    #[arg(long)]
+    pub from_plan: Option<String>,
+
+    /// Restrict standalone discovery/execution to a matching package or workspace prefix.
+    #[arg(long)]
+    pub package: Option<String>,
+
+    /// Fixed shard count (e.g. `4`) or `auto` for dynamic duration-based scaling.
+    #[arg(long, default_value = "auto")]
+    pub shards: String,
+
+    /// Target wall-clock seconds per shard when `--shards auto` is active.
+    #[arg(long, default_value_t = 180)]
+    pub target_seconds: u64,
+
+    /// Minimum shard count when `--shards auto` is active.
+    #[arg(long, default_value_t = 1)]
+    pub min_shards: usize,
+
+    /// Maximum shard count when `--shards auto` is active.
+    #[arg(long, default_value_t = 8)]
+    pub max_shards: usize,
+
+    /// 1-based shard index to execute or inspect (`1..=N`).
+    #[arg(long)]
+    pub index: Option<usize>,
+
+    /// Path to compressed timing store (default: `<repo>/.cutline/timings.bin.zst`).
+    #[arg(long)]
+    pub timings: Option<PathBuf>,
+
+    /// Execute the selected shard's test commands (requires `--index` or single shard).
+    #[arg(long)]
+    pub exec: bool,
+
+    /// Emit full `ShardPlan` JSON to stdout.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Emit GitHub Actions `strategy.matrix` JSON to stdout.
+    #[arg(long)]
+    pub matrix: bool,
+
+    /// Write Markdown shard summary table to `$GITHUB_STEP_SUMMARY` (when set) or stderr.
+    #[arg(long)]
+    pub summary: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TimingsArgs {
+    #[command(subcommand)]
+    pub action: TimingsAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TimingsAction {
+    /// Merge one or more test timing reports into `.cutline/timings.bin.zst`.
+    Ingest(TimingsIngestArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct TimingsIngestArgs {
+    /// Path to target repository (default: current directory).
+    #[arg(long, default_value = ".")]
+    pub repo: PathBuf,
+
+    /// Path to compressed timing store (default: `<repo>/.cutline/timings.bin.zst`).
+    #[arg(long)]
+    pub store: Option<PathBuf>,
+
+    /// JUnit XML report file path(s).
+    #[arg(long)]
+    pub junit: Vec<PathBuf>,
+
+    /// CTRF JSON report file path(s).
+    #[arg(long)]
+    pub ctrf: Vec<PathBuf>,
+
+    /// `go test -json` NDJSON report file path(s).
+    #[arg(long)]
+    pub go_json: Vec<PathBuf>,
+}
+
+#[derive(Debug, Args)]
 pub struct SchemaArgs {
-    /// Target schema to emit (`selection-plan` or `config`).
+    /// Target schema to emit (`selection-plan`, `shard-plan`, or `config`).
     #[arg(long, default_value = "selection-plan")]
     pub target: String,
 }

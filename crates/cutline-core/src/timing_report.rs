@@ -10,6 +10,8 @@ pub enum TimingParseError {
     InvalidJunit(String),
     #[error("invalid CTRF JSON: {0}")]
     InvalidCtrf(String),
+    #[error("invalid Go test JSON stream: {0}")]
+    InvalidGoJson(String),
 }
 
 /// Normalised per-test execution timing record reused by adapters and future `shard`/`filter` modules.
@@ -123,6 +125,43 @@ pub fn parse_ctrf_json(json: &str) -> Result<Vec<TimingRecord>, TimingParseError
             failed: t.status.eq_ignore_ascii_case("failed"),
         })
         .collect())
+}
+
+#[derive(Deserialize)]
+struct GoTestEvent {
+    #[serde(rename = "Action")]
+    action: String,
+    #[serde(rename = "Package")]
+    package: Option<String>,
+    #[serde(rename = "Test")]
+    test: Option<String>,
+    #[serde(rename = "Elapsed")]
+    elapsed: Option<f64>,
+}
+
+/// Parses `go test -json` NDJSON output into normalised `TimingRecord`s.
+pub fn parse_go_test_json(ndjson: &str) -> Result<Vec<TimingRecord>, TimingParseError> {
+    let mut records = Vec::new();
+    for line in ndjson.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let evt: GoTestEvent = serde_json::from_str(trimmed)
+            .map_err(|err| TimingParseError::InvalidGoJson(err.to_string()))?;
+        if matches!(evt.action.as_str(), "pass" | "fail")
+            && let Some(test_name) = evt.test
+        {
+            let secs = evt.elapsed.unwrap_or(0.0).max(0.0);
+            records.push(TimingRecord {
+                test_name,
+                classname: evt.package,
+                duration_ms: (secs * 1000.0).round() as u64,
+                failed: evt.action == "fail",
+            });
+        }
+    }
+    Ok(records)
 }
 
 #[cfg(test)]

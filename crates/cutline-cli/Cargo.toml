@@ -16,7 +16,9 @@ cutline-adapter-python = { path = "../adapters/cutline-adapter-python" }
 cutline-adapter-rust = { path = "../adapters/cutline-adapter-rust" }
 cutline-adapter-ts = { path = "../adapters/cutline-adapter-ts" }
 cutline-core = { path = "../cutline-core" }
+cutline-shard = { path = "../cutline-shard" }
 cutline-tia = { path = "../cutline-tia" }
+ignore.workspace = true
 schemars.workspace = true
 serde_json.workspace = true
 
