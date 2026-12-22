@@ -1,6 +1,7 @@
 use crate::cutline_config::CutlineConfig;
 use crate::graph_ir::{FileFragment, TestUnit, WorkspacePackageDeps};
 use crate::identifiers::{PackageId, RepoRelPath};
+use crate::optimise_plan::ProbeInjectionPoint;
 use crate::scope_plan::ScopeTarget;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -178,6 +179,17 @@ pub trait LanguageAdapter: Send + Sync {
         _config: &CutlineConfig,
     ) -> Result<Vec<ExecSpec>, AdapterError> {
         Ok(Vec::new())
+    }
+
+    /// Returns syntax-valid runtime fault injection points inside a non-test source file for
+    /// `cutline optimise calibrate --probe`. Uses each adapter's own Tree-sitter grammar so core
+    /// crates stay 100% grammar-free. Defaults to empty when unsupported.
+    fn probe_injection_points(
+        &self,
+        _path: &RepoRelPath,
+        _source: &[u8],
+    ) -> Vec<ProbeInjectionPoint> {
+        Vec::new()
     }
 }
 

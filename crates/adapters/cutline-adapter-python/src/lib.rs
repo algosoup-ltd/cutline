@@ -17,6 +17,7 @@ use cutline_core::adapter_contract::{
 use cutline_core::cutline_config::CutlineConfig;
 use cutline_core::graph_ir::{FileFragment, TestUnit, WorkspacePackageDeps};
 use cutline_core::identifiers::RepoRelPath;
+use cutline_core::optimise_plan::ProbeInjectionPoint;
 use cutline_core::scope_plan::ScopeTarget;
 use std::path::Path;
 
@@ -109,6 +110,60 @@ impl LanguageAdapter for PythonAdapter {
             run_all,
             config,
         )
+    }
+
+    fn probe_injection_points(
+        &self,
+        path: &RepoRelPath,
+        source: &[u8],
+    ) -> Vec<ProbeInjectionPoint> {
+        let s = path.as_str();
+        let fname = path.file_name().unwrap_or("");
+        if fname.starts_with("test_")
+            || fname.ends_with("_test.py")
+            || fname == "conftest.py"
+            || s.starts_with("tests/")
+            || s.contains("/tests/")
+        {
+            return Vec::new();
+        }
+        let mut parser = tree_sitter::Parser::new();
+        if parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let Some(tree) = parser.parse(source, None) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut stack = vec![tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "function_definition"
+                && let Some(body) = node.child_by_field_name("body")
+                && body.start_position().row > node.start_position().row
+            {
+                let sym = node
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(source).ok())
+                    .unwrap_or("func")
+                    .to_owned();
+                if !sym.starts_with("test_") {
+                    let indent = " ".repeat(body.start_position().column);
+                    out.push(ProbeInjectionPoint {
+                        byte_offset: body.start_byte(),
+                        snippet: format!("raise RuntimeError(\"cutline_probe\")\n{indent}"),
+                        symbol_name: sym,
+                    });
+                }
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        out
     }
 }
 

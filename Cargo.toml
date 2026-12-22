@@ -6,6 +6,7 @@ members = [
   "crates/cutline-tia",
   "crates/cutline-scope",
   "crates/cutline-shard",
+  "crates/cutline-optimise",
   "crates/cutline-matrix",
   "crates/adapters/cutline-adapter-generic",
   "crates/adapters/cutline-adapter-rust",

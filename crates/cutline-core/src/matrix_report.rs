@@ -75,6 +75,15 @@ pub struct MatrixCellResult {
     /// Planned command invocations emitted by Cutline in `replay` mode (for auditability).
     #[serde(default)]
     pub planned_commands: Vec<String>,
+    /// Modules dynamically activated on this PR when evaluated via `--goals` (empty for static combos).
+    #[serde(default)]
+    pub active_modules: Vec<String>,
+    /// Single plain-English line explaining why those modules fired on this PR.
+    #[serde(default)]
+    pub decision_summary: Option<String>,
+    /// Layer 2 per-PR decision latency in milliseconds (target `< 1 ms`).
+    #[serde(default)]
+    pub decision_ms: Option<u64>,
     pub error: Option<String>,
 }
 

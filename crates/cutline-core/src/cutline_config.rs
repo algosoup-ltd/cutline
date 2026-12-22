@@ -1,3 +1,4 @@
+use crate::optimise_plan::{ModuleId, OptimiseGoal};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -49,6 +50,52 @@ pub struct CutlineConfig {
     pub shard_min_marginal_gain_pct: f64,
     #[serde(default = "default_cache_max_delta_files")]
     pub cache_max_delta_files: usize,
+    #[serde(default)]
+    pub optimise: OptimiseConfig,
+}
+
+/// Optional `[optimise]` section in `cutline.toml` configuring default goal and guardrails.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OptimiseConfig {
+    #[serde(default = "default_optimise_goal")]
+    pub goal: OptimiseGoal,
+    #[serde(default)]
+    pub disabled_modules: Vec<ModuleId>,
+    #[serde(default = "default_optimise_target_seconds")]
+    pub target_seconds: u64,
+    #[serde(default = "default_optimise_min_shards")]
+    pub min_shards: usize,
+    #[serde(default = "default_optimise_max_shards")]
+    pub max_shards: usize,
+}
+
+fn default_optimise_goal() -> OptimiseGoal {
+    OptimiseGoal::Time
+}
+
+fn default_optimise_target_seconds() -> u64 {
+    180
+}
+
+fn default_optimise_min_shards() -> usize {
+    1
+}
+
+fn default_optimise_max_shards() -> usize {
+    8
+}
+
+impl Default for OptimiseConfig {
+    fn default() -> Self {
+        Self {
+            goal: default_optimise_goal(),
+            disabled_modules: Vec::new(),
+            target_seconds: default_optimise_target_seconds(),
+            min_shards: default_optimise_min_shards(),
+            max_shards: default_optimise_max_shards(),
+        }
+    }
 }
 
 fn default_max_cli_arg_bytes() -> usize {
@@ -91,6 +138,7 @@ impl Default for CutlineConfig {
             shard_boulder_ratio: DEFAULT_SHARD_BOULDER_RATIO,
             shard_min_marginal_gain_pct: DEFAULT_SHARD_MIN_MARGINAL_GAIN_PCT,
             cache_max_delta_files: DEFAULT_CACHE_MAX_DELTA_FILES,
+            optimise: OptimiseConfig::default(),
         }
     }
 }
@@ -145,6 +193,18 @@ impl CutlineConfig {
             return Err(ConfigError::InvalidValue {
                 field: "cache_max_delta_files",
                 detail: "must be >= 1".to_owned(),
+            });
+        }
+        if self.optimise.target_seconds == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "optimise.target_seconds",
+                detail: "must be >= 1".to_owned(),
+            });
+        }
+        if self.optimise.min_shards == 0 || self.optimise.min_shards > self.optimise.max_shards {
+            return Err(ConfigError::InvalidValue {
+                field: "optimise.min_shards",
+                detail: "must be >= 1 and <= optimise.max_shards".to_owned(),
             });
         }
         for glob in self

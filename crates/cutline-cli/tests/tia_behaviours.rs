@@ -1234,7 +1234,7 @@ fn w1c_boulder_split_commands_never_coalesce_to_whole_file_in_ts_or_python() {
 #[test]
 fn w2_matrix_exec_and_replay_ablation_with_100pct_bug_recall_and_worktree_cleanup() {
     use cutline_core::matrix_report::MatrixMode;
-    use cutline_matrix::{MatrixModule, MatrixRequest, PrSpec, run_matrix};
+    use cutline_matrix::{MatrixModule, MatrixRequest, MatrixTargetSpec, PrSpec, run_matrix};
     use cutline_shard::{ShardPackOptions, ShardSizing};
 
     let dir = tempdir().unwrap();
@@ -1310,10 +1310,13 @@ fn w2_matrix_exec_and_replay_ablation_with_100pct_bug_recall_and_worktree_cleanu
         repo_id: "matrixdemo".to_owned(),
         prs: prs.clone(),
         modules: vec![MatrixModule::Tia, MatrixModule::Shard],
+        target_spec: MatrixTargetSpec::PowerSet,
         mode: MatrixMode::Exec,
         package_filter: None,
         cache_path: Some(cache_path.clone()),
         timings_path: None,
+        checkpoint_path: None,
+        stream_events: false,
         shard_sizing: ShardSizing::Fixed(2),
         shard_options: ShardPackOptions::default(),
         max_runs: 50,
@@ -1349,10 +1352,13 @@ fn w2_matrix_exec_and_replay_ablation_with_100pct_bug_recall_and_worktree_cleanu
         repo_id: "matrixdemo".to_owned(),
         prs,
         modules: vec![MatrixModule::Tia, MatrixModule::Shard],
+        target_spec: MatrixTargetSpec::PowerSet,
         mode: MatrixMode::Replay,
         package_filter: None,
         cache_path: Some(cache_path),
         timings_path: None,
+        checkpoint_path: None,
+        stream_events: false,
         shard_sizing: ShardSizing::Fixed(2),
         shard_options: ShardPackOptions::default(),
         max_runs: 50,

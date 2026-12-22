@@ -114,7 +114,13 @@ def assert_static_snapshot_is_honest(doc: dict[str, Any]) -> None:
 
 
 def compute_corpus_totals(doc: dict[str, Any]) -> dict[str, Any]:
-    combos = ["baseline", "tia", "shard", "tia+shard"]
+    # Support both full 2^k ablation snapshots (`tia`, `shard`, `tia+shard`) and O(1) goal snapshots (`baseline`, `time`, ...).
+    present_combos: list[str] = []
+    for repo in doc["repos"]:
+        for row in repo["matrix_report"]["summary_rows"]:
+            if row["combo"] not in present_combos:
+                present_combos.append(row["combo"])
+    combos = present_combos or ["baseline", "tia", "shard", "tia+shard"]
     wall_ms = {c: 0.0 for c in combos}
     compute_ms = {c: 0.0 for c in combos}
     winner_counts = {c: 0 for c in combos}
@@ -129,11 +135,13 @@ def compute_corpus_totals(doc: dict[str, Any]) -> dict[str, Any]:
         base_row = get_combo_row(repo, "baseline")
         prs = int(base_row.get("prs_evaluated", repo.get("prs_requested", 20)))
         total_prs += prs
+        rows_by_name = {r["combo"]: r for r in repo["matrix_report"]["summary_rows"]}
         for c in combos:
-            r = get_combo_row(repo, c)
-            wall_ms[c] += float(r.get("mean_wall_clock_ms") or 0.0) * prs
-            compute_ms[c] += float(r.get("mean_compute_ms") or 0.0) * prs
-        w_row = get_combo_row(repo, winner) if winner else base_row
+            r = rows_by_name.get(c)
+            if r is not None:
+                wall_ms[c] += float(r.get("mean_wall_clock_ms") or 0.0) * prs
+                compute_ms[c] += float(r.get("mean_compute_ms") or 0.0) * prs
+        w_row = rows_by_name.get(winner, base_row) if winner else base_row
         safe_wall_ms += float(w_row.get("mean_wall_clock_ms") or 0.0) * prs
         safe_compute_ms += float(w_row.get("mean_compute_ms") or 0.0) * prs
 
@@ -170,11 +178,12 @@ def extract_repo_row(by_id: dict[str, Any], spec: dict[str, Any]) -> dict[str, A
     if rid not in by_id:
         raise ValueError(f"Configured repo id {rid!r} not found in snapshot")
     repo = by_id[rid]
-    base = get_combo_row(repo, "baseline")
-    tia = get_combo_row(repo, "tia")
-    combo = get_combo_row(repo, "tia+shard")
-    base_m = float(base["mean_wall_clock_ms"]) / 60_000.0
-    cut_m = float(combo["mean_wall_clock_ms"]) / 60_000.0
+    rows_by_name = {r["combo"]: r for r in repo["matrix_report"]["summary_rows"]}
+    base = rows_by_name["baseline"]
+    tia = rows_by_name.get("tia") or rows_by_name.get("time") or base
+    combo = rows_by_name.get("time") or rows_by_name.get("scope+tia+shard") or rows_by_name.get("tia+shard") or tia
+    base_m = float(base.get("mean_wall_clock_ms") or 0.0) / 60_000.0
+    cut_m = float(combo.get("mean_wall_clock_ms") or 0.0) / 60_000.0
     cut_pct = ((base_m - cut_m) / base_m * 100.0) if base_m > 0 else 0.0
     tests_all = max(0.0, 100.0 - float(tia["avg_reduction_pct"]))
     tests_sel = max(0.0, 100.0 - float(tia["selected_only_reduction_pct"]))

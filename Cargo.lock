@@ -299,6 +299,7 @@ dependencies = [
  "cutline-adapter-ts",
  "cutline-core",
  "cutline-matrix",
+ "cutline-optimise",
  "cutline-scope",
  "cutline-shard",
  "cutline-tia",
@@ -344,6 +345,7 @@ version = "0.1.0"
 dependencies = [
  "cutline-core",
  "cutline-graph",
+ "cutline-optimise",
  "cutline-scope",
  "cutline-shard",
  "cutline-tia",
@@ -351,6 +353,22 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "cutline-optimise"
+version = "0.1.0"
+dependencies = [
+ "cutline-core",
+ "cutline-graph",
+ "cutline-scope",
+ "cutline-shard",
+ "cutline-tia",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "toml",
 ]
 
 [[package]]

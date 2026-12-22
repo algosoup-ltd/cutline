@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
@@ -31,10 +32,13 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from pathlib import Path
 from typing import Any
+
+from live_ui import LiveProgressTracker
 
 SCHEMA_VERSION = 2
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -249,14 +253,21 @@ def cmd_lock(args: argparse.Namespace) -> int:
 def run_single_repo(
     binary_path: Path,
     suite_name: str,
+    runs_dir: Path,
     defaults: dict[str, Any],
     repo_cfg: dict[str, Any],
     pinned_commits: list[dict[str, str]] | None,
+    goals_override: list[str] | None = None,
+    resume: bool = False,
+    tracker: LiveProgressTracker | None = None,
 ) -> dict[str, Any]:
     repo_id = repo_cfg["id"]
     prs = int(repo_cfg.get("prs", defaults.get("prs_per_repo", 10)))
     mode = repo_cfg.get("mode", defaults.get("mode", "replay"))
     modules = repo_cfg.get("modules", defaults.get("modules", ["scope", "tia", "shard"]))
+    goals = goals_override if goals_override is not None else repo_cfg.get("goals", defaults.get("goals"))
+    combos = repo_cfg.get("combos", defaults.get("combos"))
+    all_combos = bool(repo_cfg.get("all_combos", defaults.get("all_combos", False)))
     shards = str(repo_cfg.get("shards", defaults.get("shards", "auto")))
     target_seconds = int(repo_cfg.get("target_seconds", defaults.get("target_seconds", 180)))
     boot_seconds = int(repo_cfg.get("boot_seconds", defaults.get("boot_seconds", 45)))
@@ -281,6 +292,11 @@ def run_single_repo(
     graph_cache.parent.mkdir(parents=True, exist_ok=True)
     if graph_cache.exists():
         graph_cache.unlink()
+
+    checkpoint_path = runs_dir / "checkpoints" / f"{repo_id}.jsonl"
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    if not resume and checkpoint_path.exists():
+        checkpoint_path.unlink()
 
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as tf:
         json.dump(commits, tf, indent=2)
@@ -309,10 +325,19 @@ def run_single_repo(
         str(boulder_ratio),
         "--cache",
         str(graph_cache),
+        "--checkpoint-file",
+        str(checkpoint_path),
+        "--stream-events",
         "--max-runs",
         str(max_runs),
         "--json",
     ]
+    if goals:
+        cmd.extend(["--goals", ",".join(goals)])
+    elif combos:
+        cmd.extend(["--combos", ",".join(combos)])
+    elif all_combos:
+        cmd.append("--all-combos")
     if package:
         cmd.extend(["--package", str(package)])
     if timings_file:
@@ -322,8 +347,49 @@ def run_single_repo(
         cmd.extend(["--timings", str(t_path)])
 
     started = time.perf_counter()
+    stderr_lines: list[str] = []
+    stdout_chunks: list[str] = []
     try:
-        proc = run_cmd(cmd, cwd=REPO_ROOT, check=False)
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(REPO_ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+
+        def _drain_stdout() -> None:
+            assert proc.stdout is not None
+            stdout_chunks.append(proc.stdout.read())
+
+        stdout_thread = threading.Thread(target=_drain_stdout, daemon=True)
+        stdout_thread.start()
+
+        assert proc.stderr is not None
+        for raw_line in proc.stderr:
+            stripped = raw_line.strip()
+            if stripped.startswith("{") and "\"event\":\"pr_done\"" in stripped:
+                try:
+                    evt = json.loads(stripped)
+                    if tracker is not None:
+                        tracker.on_pr_done(
+                            repo_id=evt.get("repo_id", repo_id),
+                            index=int(evt.get("index", 0)),
+                            total=int(evt.get("total", len(commits))),
+                            resumed=bool(evt.get("resumed", False)),
+                            record=evt.get("record", {}),
+                        )
+                    continue
+                except json.JSONDecodeError:
+                    pass
+            stderr_lines.append(raw_line)
+
+        proc.wait()
+        stdout_thread.join()
+        returncode = proc.returncode
+        stdout_text = "".join(stdout_chunks)
+        stderr_text = "".join(stderr_lines)
     finally:
         commits_file.unlink(missing_ok=True)
         if graph_cache.exists():
@@ -333,12 +399,12 @@ def run_single_repo(
             cache_final_bytes = None
     elapsed_ms = round((time.perf_counter() - started) * 1000)
 
-    if proc.returncode != 0:
+    if returncode != 0:
         raise RuntimeError(
-            f"cutline matrix failed for '{repo_id}' (exit {proc.returncode}):\n{proc.stderr}"
+            f"cutline matrix failed for '{repo_id}' (exit {returncode}):\n{stderr_text}"
         )
 
-    matrix_report = json.loads(proc.stdout)
+    matrix_report = json.loads(stdout_text)
     return {
         "repo_id": repo_id,
         "source": repo_cfg.get("github") or repo_cfg.get("local_path"),
@@ -394,8 +460,9 @@ def compute_aggregate(repo_results: list[dict[str, Any]]) -> dict[str, Any]:
                 total_commands += len(cell.get("commands_executed", []))
                 if cell.get("error"):
                     total_errors += 1
-            if "scope" in cells:
-                sc = cells["scope"]
+            scope_cell = cells.get("scope") or cells.get("time")
+            if scope_cell is not None:
+                sc = scope_cell
                 scope_cells += 1
                 if sc.get("package_reduction_pct") is not None:
                     scope_pkg_reductions.append(sc["package_reduction_pct"])
@@ -403,8 +470,9 @@ def compute_aggregate(repo_results: list[dict[str, Any]]) -> dict[str, Any]:
                     scope_skippable_prs += 1
                 if sc.get("scope_mode") == "full_fallback":
                     scope_fallbacks += 1
-            if "tia" in cells:
-                c = cells["tia"]
+            tia_cell = cells.get("tia") or cells.get("time")
+            if tia_cell is not None:
+                c = tia_cell
                 tia_cells += 1
                 tia_reductions.append(c["reduction_pct"])
                 mode_s = c.get("selection_mode")
@@ -477,9 +545,17 @@ def find_previous_snapshot(runs_dir: Path, exclude_path: Path | None = None) -> 
     candidates = sorted(
         p
         for p in runs_dir.glob("*.json")
-        if p.name != "latest.json" and (exclude_path is None or p.resolve() != exclude_path.resolve())
+        if p.name not in ("latest.json", "progress.json")
+        and (exclude_path is None or p.resolve() != exclude_path.resolve())
     )
-    return candidates[-1] if candidates else None
+    for cand in reversed(candidates):
+        try:
+            doc = json.loads(cand.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and "config" in doc and "repos" in doc and "aggregate" in doc:
+                return cand
+        except Exception:
+            continue
+    return None
 
 
 def evaluated_corpus_hash(doc: dict[str, Any]) -> str:
@@ -621,27 +697,50 @@ def print_run_summary(doc: dict[str, Any], out_path: Path) -> None:
         f"Recall={recall_s} | CacheHit={agg['cache_hit_rate_pct']:.1f}% WarmMed={agg['median_warm_analysis_ms']}ms | "
         f"Skew={skew_s} | Errors={agg['total_errors']}"
     )
-    print("\n| Repo | Provenance | PRs | TIA Skip (All / Sel) | Pkg Skip | Full FB | Pkg FB | Recall | Warm Med | Live Winner |")
-    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---|")
+    print("\n| Repo | Provenance | PRs | Primary Target | Baseline Avg | Cutline Avg | Speedup | Compute Saved | Tests Skipped | Packages Skipped | Warm Analysis |")
+    print("|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|")
     for rr in doc["repos"]:
         rep = rr["matrix_report"]
         prov = rep.get("timing_provenance", "static_only")
-        tia = next((r for r in rep["summary_rows"] if r["combo"] == "tia"), None)
-        scope = next((r for r in rep["summary_rows"] if r["combo"] == "scope"), None)
-        pkg_s = (
-            f"{scope['avg_package_reduction_pct']:.1f}%"
-            if scope and scope.get("avg_package_reduction_pct") is not None
-            else "—"
+        rows_by_name = {r["combo"]: r for r in rep["summary_rows"]}
+        base_row = rows_by_name.get("baseline")
+        primary_name = (
+            "time"
+            if "time" in rows_by_name
+            else (rep.get("safe_winner") or ("tia" if "tia" in rows_by_name else next((k for k in rows_by_name if k != "baseline"), "baseline")))
         )
-        if tia:
-            rec = tia.get("failing_pr_recall_pct") if prov == "measured_live" else tia.get("coedited_recall_pct")
-            rec_s = f"{rec:.1f}%" if rec is not None else "n/a"
-            winner_s = rep.get("safe_winner") or ("—" if prov == "static_only" else "none")
+        prim = rows_by_name.get(primary_name)
+        scope_row = rows_by_name.get("scope") or prim
+        if prim:
+            b_wall = (
+                f"{base_row['mean_wall_clock_ms']/1000.0:.2f}s"
+                if base_row and base_row.get("mean_wall_clock_ms") is not None
+                else "—"
+            )
+            p_wall = (
+                f"{prim['mean_wall_clock_ms']/1000.0:.2f}s"
+                if prim.get("mean_wall_clock_ms") is not None
+                else "—"
+            )
+            spd = (
+                f"{prim['wall_clock_speedup_vs_baseline']:.2f}x"
+                if prim.get("wall_clock_speedup_vs_baseline") is not None
+                else "—"
+            )
+            comp = (
+                f"{prim['compute_saved_pct']:+.1f}%"
+                if prim.get("compute_saved_pct") is not None
+                else "—"
+            )
+            pkg_s = (
+                f"{scope_row['avg_package_reduction_pct']:.1f}%"
+                if scope_row and scope_row.get("avg_package_reduction_pct") is not None
+                else "—"
+            )
             print(
-                f"| `{rr['repo_id']}` | `{prov}` | `{tia['prs_evaluated']}` | "
-                f"`{tia['avg_reduction_pct']:.1f}% / {tia['selected_only_reduction_pct']:.1f}%` | "
-                f"`{pkg_s}` | `{tia['full_fallback_rate_pct']:.1f}%` | `{tia['package_fallback_rate_pct']:.1f}%` | "
-                f"`{rec_s}` | `{tia['median_analysis_ms']}ms` | `{winner_s}` |"
+                f"| `{rr['repo_id']}` | `{prov}` | `{prim['prs_evaluated']}` | `{primary_name}` | "
+                f"`{b_wall}` | `{p_wall}` | `{spd}` | `{comp}` | "
+                f"`{prim['avg_reduction_pct']:.1f}%` | `{pkg_s}` | `{prim['median_analysis_ms']}ms` |"
             )
     print(f"\nSaved versioned JSON snapshot -> {out_path}")
 
@@ -748,6 +847,42 @@ def cmd_run(args: argparse.Namespace) -> int:
         for fut in concurrent.futures.as_completed(clone_futs):
             fut.result()
 
+    runs_dir = DEFAULT_RUNS_DIR / suite_name
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    lock_dir = runs_dir / "checkpoints"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    run_lock_fh = open(lock_dir / ".run.lock", "w", encoding="utf-8")
+    try:
+        fcntl.flock(run_lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        run_lock_fh.close()
+        raise SystemExit(
+            f"error: another benchmark run for suite '{suite_name}' is already active (lock held at {lock_dir / '.run.lock'})"
+        )
+    goals_override = (
+        [g.strip() for g in args.goals.split(",") if g.strip()]
+        if getattr(args, "goals", None)
+        else None
+    )
+    resume = bool(getattr(args, "resume", False))
+    repo_order = [rc["id"] for rc in repo_cfgs]
+    totals_by_repo = {
+        rc["id"]: len(pinned_by_repo[rc["id"]])
+        if rc["id"] in pinned_by_repo
+        else int(rc.get("prs", defaults.get("prs_per_repo", 10)))
+        for rc in repo_cfgs
+    }
+    is_live_mode = any(
+        rc.get("mode", defaults.get("mode", "replay")) == "exec" for rc in repo_cfgs
+    )
+    tracker = LiveProgressTracker(
+        suite_name=suite_name,
+        runs_dir=runs_dir,
+        repo_order=repo_order,
+        totals_by_repo=totals_by_repo,
+        quiet=not is_live_mode and not bool(getattr(args, "stream", False)),
+    )
+
     total_repos = len(repo_cfgs)
     completed = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -756,9 +891,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                 run_single_repo,
                 binary_path,
                 suite_name,
+                runs_dir,
                 defaults,
                 rc,
                 pinned_by_repo.get(rc["id"]),
+                goals_override,
+                resume,
+                tracker,
             ): rc["id"]
             for rc in repo_cfgs
         }
@@ -768,8 +907,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             results_map[rid] = res
             completed += 1
             print(
-                f"[bench run {completed}/{total_repos}] {rid} ({res['prs_requested']} PRs, "
-                f"{res['invocation_duration_ms']/1000:.1f}s)",
+                f"\n[repo complete {completed}/{total_repos}] {rid} ({res['prs_requested']} PRs, "
+                f"{res['invocation_duration_ms']/1000:.1f}s total)",
                 file=sys.stderr,
                 flush=True,
             )
@@ -782,8 +921,6 @@ def cmd_run(args: argparse.Namespace) -> int:
     ts_slug = now_utc.strftime("%Y%m%dT%H%M%S") + f"{now_utc.microsecond // 1000:03d}Z"
     run_id = f"{ts_slug}_{cutline_meta['git_short_sha']}"
 
-    runs_dir = DEFAULT_RUNS_DIR / suite_name
-    runs_dir.mkdir(parents=True, exist_ok=True)
     out_path = Path(args.out).resolve() if args.out else (runs_dir / f"{run_id}.json")
     prev_path = find_previous_snapshot(runs_dir, exclude_path=out_path)
 
@@ -864,6 +1001,9 @@ def main() -> int:
     p_run.add_argument("--from-snapshot", help="Replay exact commits recorded in an earlier snapshot JSON")
     p_run.add_argument("--out", help="Optional explicit output JSON path")
     p_run.add_argument("--binary", help="Optional path to cutline binary (default: target/release/cutline)")
+    p_run.add_argument("--goals", help="Override goal targets (e.g. baseline,time or baseline,time,compute,safe)")
+    p_run.add_argument("--resume", action="store_true", help="Resume from per-PR JSONL checkpoints, skipping already-completed PRs")
+    p_run.add_argument("--stream", action="store_true", help="Print live per-PR visual cards even on static replay runs")
     p_run.set_defaults(func=cmd_run)
 
     p_diff = sub.add_parser("diff", help="Compare two saved benchmark JSON snapshots")

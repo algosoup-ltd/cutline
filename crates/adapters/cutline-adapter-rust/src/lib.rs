@@ -16,6 +16,7 @@ use cutline_core::adapter_contract::{
 use cutline_core::cutline_config::CutlineConfig;
 use cutline_core::graph_ir::{FileFragment, TestUnit, WorkspacePackageDeps};
 use cutline_core::identifiers::RepoRelPath;
+use cutline_core::optimise_plan::ProbeInjectionPoint;
 use cutline_core::scope_plan::ScopeTarget;
 use std::path::Path;
 
@@ -96,6 +97,92 @@ impl LanguageAdapter for RustAdapter {
             config,
         )
     }
+
+    fn probe_injection_points(
+        &self,
+        path: &RepoRelPath,
+        source: &[u8],
+    ) -> Vec<ProbeInjectionPoint> {
+        let s = path.as_str();
+        if s.contains("/tests/") || s.starts_with("tests/") || s.ends_with("_test.rs") {
+            return Vec::new();
+        }
+        let mut parser = tree_sitter::Parser::new();
+        if parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let Some(tree) = parser.parse(source, None) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut stack = vec![tree.root_node()];
+        while let Some(node) = stack.pop() {
+            // Skip `#[cfg(test)] mod ...` subtrees so we only probe production code.
+            if node.kind() == "mod_item" && has_cfg_test_attr(node, source) {
+                continue;
+            }
+            if node.kind() == "function_item"
+                && !has_test_attr(node, source)
+                && let Some(body) = node.child_by_field_name("body")
+            {
+                let start = body.start_byte();
+                if source.get(start) == Some(&b'{') {
+                    let sym = node
+                        .child_by_field_name("name")
+                        .and_then(|n| n.utf8_text(source).ok())
+                        .unwrap_or("fn")
+                        .to_owned();
+                    out.push(ProbeInjectionPoint {
+                        byte_offset: start + 1,
+                        snippet: " panic!(\"cutline_probe\"); ".to_owned(),
+                        symbol_name: sym,
+                    });
+                }
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        out
+    }
+}
+
+fn has_cfg_test_attr(node: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    let mut prev = node.prev_sibling();
+    while let Some(sib) = prev {
+        if sib.kind() == "attribute_item" {
+            if let Ok(text) = sib.utf8_text(source)
+                && text.contains("cfg(test)")
+            {
+                return true;
+            }
+            prev = sib.prev_sibling();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn has_test_attr(node: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    let mut prev = node.prev_sibling();
+    while let Some(sib) = prev {
+        if sib.kind() == "attribute_item" {
+            if let Ok(text) = sib.utf8_text(source)
+                && (text.contains("test") || text.contains("bench"))
+            {
+                return true;
+            }
+            prev = sib.prev_sibling();
+        } else {
+            break;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

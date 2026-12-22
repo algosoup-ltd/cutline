@@ -17,6 +17,7 @@ use cutline_core::adapter_contract::{
 use cutline_core::cutline_config::CutlineConfig;
 use cutline_core::graph_ir::{FileFragment, TestUnit, WorkspacePackageDeps};
 use cutline_core::identifiers::RepoRelPath;
+use cutline_core::optimise_plan::ProbeInjectionPoint;
 use cutline_core::scope_plan::ScopeTarget;
 use std::path::Path;
 
@@ -98,6 +99,53 @@ impl LanguageAdapter for GoAdapter {
             run_all,
             config,
         )
+    }
+
+    fn probe_injection_points(
+        &self,
+        path: &RepoRelPath,
+        source: &[u8],
+    ) -> Vec<ProbeInjectionPoint> {
+        let s = path.as_str();
+        if s.ends_with("_test.go") {
+            return Vec::new();
+        }
+        let mut parser = tree_sitter::Parser::new();
+        if parser
+            .set_language(&tree_sitter_go::LANGUAGE.into())
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let Some(tree) = parser.parse(source, None) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut stack = vec![tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if matches!(node.kind(), "function_declaration" | "method_declaration")
+                && let Some(body) = node.child_by_field_name("body")
+                && source.get(body.start_byte()) == Some(&b'{')
+            {
+                let sym = node
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(source).ok())
+                    .unwrap_or("func")
+                    .to_owned();
+                if sym != "init" {
+                    out.push(ProbeInjectionPoint {
+                        byte_offset: body.start_byte() + 1,
+                        snippet: " panic(\"cutline_probe\"); ".to_owned(),
+                        symbol_name: sym,
+                    });
+                }
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        out
     }
 }
 

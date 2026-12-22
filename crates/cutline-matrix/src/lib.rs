@@ -10,6 +10,15 @@
 //!   timing store when no external store is loaded, and reports 100% measured wall-clock, compute,
 //!   live shard skew, and pass/fail recall.
 
+pub mod checkpoint;
+mod exec_worktree;
+mod goal_runner;
+
+use crate::checkpoint::CheckpointWriter;
+use crate::exec_worktree::{
+    WorktreeGuard, clone_target_dir_cow, prepare_base_cargo_target, run_specs_recorded,
+};
+use crate::goal_runner::{evaluate_goal_exec_cell, evaluate_goal_replay_cell};
 use cutline_core::adapter_contract::{
     AdapterMatch, CommandBuildOptions, ExecSpec, LanguageAdapter, coalesce_scope_specs,
 };
@@ -20,10 +29,12 @@ use cutline_core::matrix_report::{
     MATRIX_REPORT_SCHEMA_VERSION, MatrixCellResult, MatrixMode, MatrixReport, MatrixRowSummary,
     PrMatrixRecord, RecordedCommand, TimingProvenance,
 };
+use cutline_core::optimise_plan::{OptimiseGoal, RepoOptimiseProfile};
 use cutline_core::scope_plan::{ScopeMode, ScopePlan, ScopeTarget};
 use cutline_core::selection_plan::{SelectionMode, SelectionPlan};
 use cutline_core::timing_report::TimingRecord;
 use cutline_graph::git_diff_reader::GitDiffReader;
+use cutline_optimise::load_profile;
 use cutline_scope::{ScopeError, ScopeRequest, analyse_scope};
 use cutline_shard::{
     ShardPackOptions, ShardSizing, TimingLoadOutcome, TimingStore, pack_shards_with_options,
@@ -32,8 +43,6 @@ use cutline_tia::{AnalyseRequest, TiaError, analyse_impact_with_inventory};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Instant;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -59,6 +68,8 @@ pub enum MatrixError {
     Worktree(String),
     #[error("adapter error: {0}")]
     Adapter(String),
+    #[error("checkpoint error: {0}")]
+    Checkpoint(String),
 }
 
 /// Standalone orthogonal modules composable inside `cutline matrix` (`2^3 = 8` power set).
@@ -109,15 +120,53 @@ pub struct PrSpec {
     pub label: String,
 }
 
+/// One target row evaluated per PR inside `cutline matrix`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MatrixTarget {
+    Baseline,
+    Goal(OptimiseGoal),
+    Combo(ModuleCombo),
+}
+
+impl MatrixTarget {
+    pub fn name(&self) -> String {
+        match self {
+            Self::Baseline => "baseline".to_owned(),
+            Self::Goal(g) => g.as_str().to_owned(),
+            Self::Combo(c) => c.name.clone(),
+        }
+    }
+
+    pub fn uses_scope(&self) -> bool {
+        match self {
+            Self::Baseline => false,
+            Self::Goal(g) => matches!(g, OptimiseGoal::Time | OptimiseGoal::Compute),
+            Self::Combo(c) => c.has(MatrixModule::Scope),
+        }
+    }
+}
+
+/// Selects whether `cutline matrix` evaluates `O(1)` goals (`baseline,time`), explicit combos,
+/// or the exhaustive `2^k` power set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MatrixTargetSpec {
+    Goals(Vec<MatrixTarget>),
+    Combos(Vec<ModuleCombo>),
+    PowerSet,
+}
+
 pub struct MatrixRequest<'a> {
     pub repo_root: &'a Path,
     pub repo_id: String,
     pub prs: Vec<PrSpec>,
     pub modules: Vec<MatrixModule>,
+    pub target_spec: MatrixTargetSpec,
     pub mode: MatrixMode,
     pub package_filter: Option<&'a str>,
     pub cache_path: Option<PathBuf>,
     pub timings_path: Option<PathBuf>,
+    pub checkpoint_path: Option<PathBuf>,
+    pub stream_events: bool,
     pub shard_sizing: ShardSizing,
     pub shard_options: ShardPackOptions,
     pub max_runs: usize,
@@ -154,22 +203,49 @@ pub fn build_power_set(modules: &[MatrixModule]) -> Vec<ModuleCombo> {
     combos
 }
 
-/// Runs the `2^k` ablation across all `req.prs`, returning a self-contained `MatrixReport`.
+/// Runs the selected targets (`--goals`, `--combos`, or `2^k` power set) across all `req.prs`,
+/// flushing each completed PR to `--checkpoint-file` / `--stream-events` as soon as it finishes.
 pub fn run_matrix(req: &MatrixRequest<'_>) -> Result<MatrixReport, MatrixError> {
     if req.prs.is_empty() {
         return Err(MatrixError::EmptyPrList);
     }
 
-    let combos = build_power_set(&req.modules);
-    let requested_runs = req.prs.len().saturating_mul(combos.len());
+    let targets: Vec<MatrixTarget> = match &req.target_spec {
+        MatrixTargetSpec::Goals(list) => list.clone(),
+        MatrixTargetSpec::Combos(list) => list
+            .iter()
+            .map(|c| {
+                if c.modules.is_empty() {
+                    MatrixTarget::Baseline
+                } else {
+                    MatrixTarget::Combo(c.clone())
+                }
+            })
+            .collect(),
+        MatrixTargetSpec::PowerSet => build_power_set(&req.modules)
+            .into_iter()
+            .map(|c| {
+                if c.modules.is_empty() {
+                    MatrixTarget::Baseline
+                } else {
+                    MatrixTarget::Combo(c)
+                }
+            })
+            .collect(),
+    };
+
+    let target_names: Vec<String> = targets.iter().map(MatrixTarget::name).collect();
+    let requested_runs = req.prs.len().saturating_mul(targets.len());
     if requested_runs > req.max_runs {
         return Err(MatrixError::BudgetExceeded {
             requested: requested_runs,
             prs: req.prs.len(),
-            combos: combos.len(),
+            combos: targets.len(),
             max_runs: req.max_runs,
         });
     }
+
+    let loaded_profile: Option<RepoOptimiseProfile> = load_profile(req.repo_root).ok().flatten();
 
     let loaded_timing_store = match &req.timings_path {
         Some(path) => match TimingStore::load(path) {
@@ -194,17 +270,64 @@ pub fn run_matrix(req: &MatrixRequest<'_>) -> Result<MatrixReport, MatrixError> 
         MatrixMode::Exec => TimingProvenance::MeasuredLive,
     };
 
-    let mut pr_records = Vec::with_capacity(req.prs.len());
+    let checkpoint_fingerprint = format!(
+        "pkg={:?}|sizing={:?}|boot={}|boulder={:.3}|gain={:.2}|profile={}",
+        req.package_filter,
+        req.shard_sizing,
+        req.shard_options.boot_overhead_ms,
+        req.shard_options.boulder_ratio,
+        req.shard_options.min_marginal_gain_pct,
+        loaded_profile
+            .as_ref()
+            .and_then(|p| serde_json::to_string(p).ok())
+            .unwrap_or_default()
+    );
 
-    for pr in &req.prs {
+    let checkpoint = CheckpointWriter::open(
+        req.checkpoint_path.as_deref(),
+        &req.repo_id,
+        req.mode,
+        &target_names,
+        &checkpoint_fingerprint,
+        req.stream_events,
+    )?;
+
+    let mut pr_records = Vec::with_capacity(req.prs.len());
+    let total_prs = req.prs.len();
+
+    for (idx, pr) in req.prs.iter().enumerate() {
+        let resolved_base = GitDiffReader::resolve_commit(req.repo_root, &pr.base_rev).ok();
+        let resolved_head = GitDiffReader::resolve_commit(req.repo_root, &pr.head_rev).ok();
+        if let (Some(base_sha), Some(head_sha)) =
+            (resolved_base.as_deref(), resolved_head.as_deref())
+            && let Some(resumed) = checkpoint.find_resumed(base_sha, head_sha)
+        {
+            checkpoint.record_pr(idx + 1, total_prs, &resumed, true)?;
+            pr_records.push(resumed);
+            continue;
+        }
+
         let record = match req.mode {
-            MatrixMode::Replay => evaluate_pr_replay(req, pr, &combos, &loaded_timing_store)?,
-            MatrixMode::Exec => evaluate_pr_exec(req, pr, &combos, &loaded_timing_store)?,
+            MatrixMode::Replay => evaluate_pr_replay(
+                req,
+                pr,
+                &targets,
+                loaded_profile.as_ref(),
+                &loaded_timing_store,
+            )?,
+            MatrixMode::Exec => evaluate_pr_exec(
+                req,
+                pr,
+                &targets,
+                loaded_profile.as_ref(),
+                &loaded_timing_store,
+            )?,
         };
+        checkpoint.record_pr(idx + 1, total_prs, &record, false)?;
         pr_records.push(record);
     }
 
-    let summary_rows = aggregate_summaries(&combos, &pr_records, req.mode);
+    let summary_rows = aggregate_summaries(&target_names, &pr_records, req.mode);
     let disqualified_combos: Vec<String> = summary_rows
         .iter()
         .filter(|r| r.disqualified)
@@ -241,13 +364,16 @@ pub fn run_matrix(req: &MatrixRequest<'_>) -> Result<MatrixReport, MatrixError> 
         mode: req.mode,
         timing_provenance: provenance,
         repo_id: req.repo_id.clone(),
-        modules_evaluated: req
-            .modules
-            .iter()
-            .map(|m| m.as_str().to_owned())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect(),
+        modules_evaluated: match &req.target_spec {
+            MatrixTargetSpec::Goals(_) => target_names,
+            _ => req
+                .modules
+                .iter()
+                .map(|m| m.as_str().to_owned())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+        },
         prs: pr_records,
         summary_rows,
         safe_winner,
@@ -258,10 +384,11 @@ pub fn run_matrix(req: &MatrixRequest<'_>) -> Result<MatrixReport, MatrixError> 
 fn evaluate_pr_replay(
     req: &MatrixRequest<'_>,
     pr: &PrSpec,
-    combos: &[ModuleCombo],
+    targets: &[MatrixTarget],
+    profile: Option<&RepoOptimiseProfile>,
     timing_store: &TimingStore,
 ) -> Result<PrMatrixRecord, MatrixError> {
-    let any_scope = req.modules.contains(&MatrixModule::Scope);
+    let any_scope = targets.iter().any(MatrixTarget::uses_scope);
 
     // Run TIA first (updates cache snapshot on disk if configured); then Scope reuses the exact
     // same warm snapshot at `resolved_head` with zero double Tree-sitter parsing!
@@ -313,7 +440,31 @@ fn evaluate_pr_replay(
 
     let mut cells: BTreeMap<String, MatrixCellResult> = BTreeMap::new();
 
-    for combo in combos {
+    for target in targets {
+        if let MatrixTarget::Goal(goal) = target {
+            let cell = evaluate_goal_replay_cell(
+                *goal,
+                req,
+                profile,
+                scope_plan.as_ref(),
+                &tia_plan,
+                &all_tests,
+                total_tests,
+                total_packages,
+                cache_bytes,
+                timing_store,
+            );
+            cells.insert(cell.combo.clone(), cell);
+            continue;
+        }
+        let empty_combo = ModuleCombo {
+            name: "baseline".to_owned(),
+            modules: BTreeSet::new(),
+        };
+        let combo = match target {
+            MatrixTarget::Combo(c) => c,
+            MatrixTarget::Baseline | MatrixTarget::Goal(_) => &empty_combo,
+        };
         let use_scope = combo.has(MatrixModule::Scope);
         let use_tia = combo.has(MatrixModule::Tia);
         let use_shard = combo.has(MatrixModule::Shard);
@@ -434,6 +585,9 @@ fn evaluate_pr_replay(
                 },
                 commands_executed: Vec::new(),
                 planned_commands: planned_cmds,
+                active_modules: Vec::new(),
+                decision_summary: None,
+                decision_ms: None,
                 error: None,
             },
         );
@@ -451,7 +605,8 @@ fn evaluate_pr_replay(
 fn evaluate_pr_exec(
     req: &MatrixRequest<'_>,
     pr: &PrSpec,
-    combos: &[ModuleCombo],
+    targets: &[MatrixTarget],
+    profile: Option<&RepoOptimiseProfile>,
     base_timing_store: &TimingStore,
 ) -> Result<PrMatrixRecord, MatrixError> {
     let resolved_head = GitDiffReader::resolve_commit(req.repo_root, &pr.head_rev)
@@ -460,7 +615,7 @@ fn evaluate_pr_exec(
     let wt_guard = WorktreeGuard::create(req.repo_root, &resolved_head)?;
     let wt_root = wt_guard.path();
 
-    let any_scope = req.modules.contains(&MatrixModule::Scope);
+    let any_scope = targets.iter().any(MatrixTarget::uses_scope);
 
     let (tia_plan, all_tests) = analyse_impact_with_inventory(&AnalyseRequest {
         repo_root: wt_root,
@@ -553,7 +708,37 @@ fn evaluate_pr_exec(
     }
 
     let mut cells: BTreeMap<String, MatrixCellResult> = BTreeMap::new();
-    for combo in combos {
+    for target in targets {
+        if let MatrixTarget::Goal(goal) = target {
+            let cell = evaluate_goal_exec_cell(
+                *goal,
+                req,
+                wt_root,
+                wt_guard.scratch_root(),
+                &workspaces,
+                profile,
+                scope_plan.as_ref(),
+                &tia_plan,
+                &all_tests,
+                &full_build_specs,
+                base_cargo_target.as_deref(),
+                base_failed,
+                total_tests,
+                total_packages,
+                cache_bytes,
+                &live_timing_store,
+            )?;
+            cells.insert(cell.combo.clone(), cell);
+            continue;
+        }
+        let empty_combo = ModuleCombo {
+            name: "baseline".to_owned(),
+            modules: BTreeSet::new(),
+        };
+        let combo = match target {
+            MatrixTarget::Combo(c) => c,
+            MatrixTarget::Baseline | MatrixTarget::Goal(_) => &empty_combo,
+        };
         let use_scope = combo.has(MatrixModule::Scope);
         let use_tia = combo.has(MatrixModule::Tia);
         let use_shard = combo.has(MatrixModule::Shard);
@@ -588,6 +773,9 @@ fn evaluate_pr_exec(
                     recall_pct: Some(100.0),
                     commands_executed: base_cmds.clone(),
                     planned_commands: Vec::new(),
+                    active_modules: Vec::new(),
+                    decision_summary: None,
+                    decision_ms: None,
                     error: base_err.clone(),
                 },
             );
@@ -798,6 +986,9 @@ fn evaluate_pr_exec(
                 recall_pct,
                 commands_executed: cell_recorded,
                 planned_commands: Vec::new(),
+                active_modules: Vec::new(),
+                decision_summary: None,
+                decision_ms: None,
                 error: cell_err,
             },
         );
@@ -864,7 +1055,7 @@ fn seed_timings_from_baseline(
 }
 
 fn aggregate_summaries(
-    combos: &[ModuleCombo],
+    target_names: &[String],
     prs: &[PrMatrixRecord],
     mode: MatrixMode,
 ) -> Vec<MatrixRowSummary> {
@@ -880,11 +1071,11 @@ fn aggregate_summaries(
     let base_mean_wall = (!baseline_walls.is_empty()).then(|| mean_u64(&baseline_walls));
     let base_mean_compute = (!baseline_computes.is_empty()).then(|| mean_u64(&baseline_computes));
 
-    let mut rows = Vec::with_capacity(combos.len());
-    for combo in combos {
+    let mut rows = Vec::with_capacity(target_names.len());
+    for target_name in target_names {
         let cells: Vec<&MatrixCellResult> = prs
             .iter()
-            .filter_map(|p| p.cells.get(&combo.name))
+            .filter_map(|p| p.cells.get(target_name))
             .collect();
         let n = cells.len();
         if n == 0 {
@@ -1018,7 +1209,7 @@ fn aggregate_summaries(
 
         let mut disqualified = false;
         let mut disqualification_reason = None;
-        if combo.name != "baseline" {
+        if target_name != "baseline" {
             if let Some(recall) = failing_pr_recall_pct
                 && recall < 100.0
             {
@@ -1044,7 +1235,7 @@ fn aggregate_summaries(
         }
 
         rows.push(MatrixRowSummary {
-            combo: combo.name.clone(),
+            combo: target_name.clone(),
             prs_evaluated: n,
             failing_prs_total: failing_total,
             failing_prs_caught: failing_caught,
@@ -1075,7 +1266,10 @@ fn aggregate_summaries(
     rows
 }
 
-fn compute_coedited_test_recall(plan: &SelectionPlan, all_tests: &[TestUnit]) -> Option<f64> {
+pub(crate) fn compute_coedited_test_recall(
+    plan: &SelectionPlan,
+    all_tests: &[TestUnit],
+) -> Option<f64> {
     if plan.mode == SelectionMode::FullFallback {
         return Some(100.0);
     }
@@ -1166,7 +1360,7 @@ fn build_all_workspace_scope_specs(
     Ok(coalesce_scope_specs(specs))
 }
 
-fn build_workspace_specs(
+pub(crate) fn build_workspace_specs(
     adapters: &[&dyn LanguageAdapter],
     workspaces: &[AdapterMatch],
     selected_tests: &[TestUnit],
@@ -1202,202 +1396,7 @@ fn build_workspace_specs(
     Ok(coalesce_scope_specs(specs))
 }
 
-fn prepare_base_cargo_target(
-    repo_root: &Path,
-    base_rev: &str,
-    workspaces: &[AdapterMatch],
-) -> PathBuf {
-    let base_target = repo_root.join(".cutline").join("exec-base-target");
-    let stamp_file = base_target.join(".cutline-base-rev");
-    if let Ok(existing) = fs::read_to_string(&stamp_file)
-        && existing.trim() == base_rev
-    {
-        return base_target;
-    }
-
-    // Warm-compile `base_rev` once in an isolated worktree so every combo starts from an
-    // identical pre-PR cache (matching GitHub Actions `actions/cache` from `main`).
-    let _ = fs::create_dir_all(&base_target);
-    if let Ok(base_wt) = WorktreeGuard::create(repo_root, base_rev) {
-        let mut cargo_roots: BTreeSet<String> = BTreeSet::new();
-        for ws in workspaces {
-            if ws.adapter_id == "rust" {
-                let root = ws
-                    .metadata
-                    .get("cargo_workspace_root")
-                    .cloned()
-                    .unwrap_or_else(|| ".".to_owned());
-                cargo_roots.insert(root);
-            }
-        }
-        if cargo_roots.is_empty() {
-            cargo_roots.insert(".".to_owned());
-        }
-        for rel_root in cargo_roots {
-            let cwd = if rel_root == "." {
-                base_wt.path().to_path_buf()
-            } else {
-                base_wt.path().join(rel_root)
-            };
-            let _ = Command::new("cargo")
-                .current_dir(&cwd)
-                .args(["test", "--workspace", "--no-run"])
-                .env("CARGO_TARGET_DIR", &base_target)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-        let _ = fs::write(&stamp_file, base_rev);
-    }
-    base_target
-}
-
-fn clone_target_dir_cow(base_target: &Path, scratch_root: &Path, label: &str) -> Option<PathBuf> {
-    let safe_label: String = label
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let dest = scratch_root.join(format!("target-{safe_label}"));
-    if dest.exists() {
-        let _ = fs::remove_dir_all(&dest);
-    }
-    if !base_target.exists() {
-        let _ = fs::create_dir_all(&dest);
-        return Some(dest);
-    }
-    // Use copy-on-write clone on macOS APFS (`cp -cR`) or Linux reflink (`cp -a --reflink=auto`)
-    // so per-combo target isolation is near-instant with zero duplicate disk blocks.
-    #[cfg(target_os = "macos")]
-    let status = Command::new("cp")
-        .args(["-cR"])
-        .arg(base_target)
-        .arg(&dest)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    #[cfg(not(target_os = "macos"))]
-    let status = Command::new("cp")
-        .args(["-a", "--reflink=auto"])
-        .arg(base_target)
-        .arg(&dest)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-
-    match status {
-        Ok(st) if st.success() => Some(dest),
-        _ => {
-            let _ = fs::create_dir_all(&dest);
-            Some(dest)
-        }
-    }
-}
-
-fn run_specs_recorded(
-    worktree_root: &Path,
-    specs: &[ExecSpec],
-    cargo_target_override: Option<&Path>,
-) -> (Vec<RecordedCommand>, bool, u64, Option<String>) {
-    let mut recorded = Vec::with_capacity(specs.len());
-    let mut total_ms = 0u64;
-    let mut any_failed = false;
-
-    for spec in specs {
-        let cwd = if spec.working_dir.is_root_marker() {
-            worktree_root.to_path_buf()
-        } else {
-            worktree_root.join(spec.working_dir.to_path_buf())
-        };
-        let mut effective_args = spec.args.clone();
-        // Disable Go's test-result cache in live benchmarks so subsequent combos never get fake
-        // `(cached)` 0ms timings after baseline runs.
-        if spec.program == "go"
-            && effective_args.first().is_some_and(|a| a == "test")
-            && !effective_args.iter().any(|a| a.starts_with("-count="))
-        {
-            effective_args.insert(1, "-count=1".to_owned());
-        }
-        let started = Instant::now();
-        let mut cmd = Command::new(&spec.program);
-        cmd.current_dir(&cwd)
-            .args(&effective_args)
-            .envs(&spec.env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        // Prepend worktree-local `.venv/bin` and `node_modules/.bin` to PATH when present so
-        // `pytest`, `vitest`, `jest`, and `ruff` resolve inside isolated worktrees.
-        let mut extra_bins: Vec<PathBuf> = Vec::new();
-        let venv_bin = worktree_root.join(".venv").join("bin");
-        if venv_bin.is_dir() {
-            extra_bins.push(venv_bin);
-        }
-        let nm_bin = worktree_root.join("node_modules").join(".bin");
-        if nm_bin.is_dir() {
-            extra_bins.push(nm_bin);
-        }
-        if !extra_bins.is_empty() {
-            let mut paths = extra_bins;
-            if let Some(existing) = std::env::var_os("PATH") {
-                paths.extend(std::env::split_paths(&existing));
-            }
-            if let Ok(joined) = std::env::join_paths(paths) {
-                cmd.env("PATH", joined);
-            }
-        }
-        if spec.program == "cargo"
-            && let Some(target_dir) = cargo_target_override
-        {
-            cmd.env("CARGO_TARGET_DIR", target_dir);
-        }
-        let status = cmd.status();
-        let dur_ms = started.elapsed().as_millis() as u64;
-        total_ms = total_ms.saturating_add(dur_ms);
-
-        match status {
-            Ok(st) => {
-                let code = st.code().unwrap_or(1);
-                if !st.success() {
-                    any_failed = true;
-                }
-                recorded.push(RecordedCommand {
-                    adapter_id: spec.adapter_id.clone(),
-                    package_id: spec.package_id.as_str().to_owned(),
-                    working_dir: spec.working_dir.as_str().to_owned(),
-                    program: spec.program.clone(),
-                    args: effective_args,
-                    exit_code: code,
-                    duration_ms: dur_ms,
-                });
-            }
-            Err(err) => {
-                return (
-                    recorded,
-                    true,
-                    total_ms,
-                    Some(format!(
-                        "failed spawning '{}' in {}: {err}",
-                        spec.program,
-                        cwd.display()
-                    )),
-                );
-            }
-        }
-    }
-
-    (recorded, any_failed, total_ms, None)
-}
-
-fn compute_live_skew(durations: &[u64]) -> f64 {
+pub(crate) fn compute_live_skew(durations: &[u64]) -> f64 {
     let mut vals: Vec<u64> = durations.iter().copied().filter(|&d| d > 0).collect();
     if vals.len() <= 1 {
         return 1.0;
@@ -1431,101 +1430,6 @@ fn round1(v: f64) -> f64 {
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
-}
-
-/// RAII guard for an isolated detached git worktree used by `--mode exec`.
-struct WorktreeGuard {
-    repo_root: PathBuf,
-    _tempdir: tempfile::TempDir,
-    wt_path: PathBuf,
-}
-
-impl WorktreeGuard {
-    fn create(repo_root: &Path, commit_sha: &str) -> Result<Self, MatrixError> {
-        let tempdir = tempfile::tempdir()
-            .map_err(|e| MatrixError::Worktree(format!("failed creating tempdir: {e}")))?;
-        let wt_path = tempdir.path().join("wt");
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(repo_root)
-            .args(["worktree", "add", "--detach"])
-            .arg(&wt_path)
-            .arg(commit_sha)
-            .output()
-            .map_err(|e| MatrixError::Worktree(format!("failed running git worktree add: {e}")))?;
-        if !out.status.success() {
-            return Err(MatrixError::Worktree(format!(
-                "git worktree add failed for {commit_sha}: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-        // Populate untracked local dependency environments (`node_modules`, `.venv`) into the
-        // detached worktree so JS/TS and Python test runners execute cleanly.
-        // - `node_modules` uses CoW clone (`cp -cR` on macOS / `--reflink=auto` on Linux) because
-        //   `pnpm` rejects symlinked `node_modules` ("workspace hoist directory is not a real directory").
-        // - `.venv` uses a symlink because Python venvs embed absolute script paths and work cleanly via symlink.
-        #[cfg(unix)]
-        {
-            let nm_src = repo_root.join("node_modules");
-            let nm_dst = wt_path.join("node_modules");
-            if nm_src.is_dir() && !nm_dst.exists() {
-                #[cfg(target_os = "macos")]
-                let copied = Command::new("cp")
-                    .args(["-cR"])
-                    .arg(&nm_src)
-                    .arg(&nm_dst)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .is_ok_and(|s| s.success());
-                #[cfg(not(target_os = "macos"))]
-                let copied = Command::new("cp")
-                    .args(["-a", "--reflink=auto"])
-                    .arg(&nm_src)
-                    .arg(&nm_dst)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .is_ok_and(|s| s.success());
-                if !copied {
-                    let _ = std::os::unix::fs::symlink(&nm_src, &nm_dst);
-                }
-            }
-            let venv_src = repo_root.join(".venv");
-            let venv_dst = wt_path.join(".venv");
-            if venv_src.is_dir() && !venv_dst.exists() {
-                let _ = std::os::unix::fs::symlink(&venv_src, &venv_dst);
-            }
-        }
-        Ok(Self {
-            repo_root: repo_root.to_path_buf(),
-            _tempdir: tempdir,
-            wt_path,
-        })
-    }
-
-    fn path(&self) -> &Path {
-        &self.wt_path
-    }
-
-    fn scratch_root(&self) -> &Path {
-        self._tempdir.path()
-    }
-}
-
-impl Drop for WorktreeGuard {
-    fn drop(&mut self) {
-        let _ = Command::new("git")
-            .arg("-C")
-            .arg(&self.repo_root)
-            .args(["worktree", "remove", "--force"])
-            .arg(&self.wt_path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
 }
 
 #[cfg(test)]
@@ -1594,6 +1498,9 @@ mod tests {
                     recall_pct: Some(100.0),
                     commands_executed: Vec::new(),
                     planned_commands: Vec::new(),
+                    active_modules: Vec::new(),
+                    decision_summary: None,
+                    decision_ms: None,
                     error: None,
                 },
             );
@@ -1605,7 +1512,8 @@ mod tests {
             changed_files_count: 1,
             cells,
         }];
-        let summaries = aggregate_summaries(&combos, &prs, MatrixMode::Replay);
+        let names: Vec<String> = combos.iter().map(|c| c.name.clone()).collect();
+        let summaries = aggregate_summaries(&names, &prs, MatrixMode::Replay);
         for row in &summaries {
             assert_eq!(row.median_wall_clock_ms, None);
             assert_eq!(row.mean_wall_clock_ms, None);
@@ -1652,6 +1560,9 @@ mod tests {
                 recall_pct: Some(100.0),
                 commands_executed: Vec::new(),
                 planned_commands: Vec::new(),
+                active_modules: Vec::new(),
+                decision_summary: None,
+                decision_ms: None,
                 error: None,
             },
         );
@@ -1684,6 +1595,9 @@ mod tests {
                 recall_pct: Some(0.0),
                 commands_executed: Vec::new(),
                 planned_commands: Vec::new(),
+                active_modules: Vec::new(),
+                decision_summary: None,
+                decision_ms: None,
                 error: None,
             },
         );
@@ -1694,7 +1608,8 @@ mod tests {
             changed_files_count: 1,
             cells,
         }];
-        let summaries = aggregate_summaries(&combos, &prs, MatrixMode::Exec);
+        let names: Vec<String> = combos.iter().map(|c| c.name.clone()).collect();
+        let summaries = aggregate_summaries(&names, &prs, MatrixMode::Exec);
         let tia_row = summaries.iter().find(|r| r.combo == "tia").unwrap();
         assert!(tia_row.disqualified);
         assert_eq!(tia_row.failing_pr_recall_pct, Some(0.0));
@@ -1735,6 +1650,9 @@ mod tests {
                 recall_pct: Some(100.0),
                 commands_executed: Vec::new(),
                 planned_commands: Vec::new(),
+                active_modules: Vec::new(),
+                decision_summary: None,
+                decision_ms: None,
                 error: None,
             },
         );
@@ -1767,6 +1685,9 @@ mod tests {
                 recall_pct: Some(100.0),
                 commands_executed: Vec::new(),
                 planned_commands: Vec::new(),
+                active_modules: Vec::new(),
+                decision_summary: None,
+                decision_ms: None,
                 error: None,
             },
         );
@@ -1777,7 +1698,8 @@ mod tests {
             changed_files_count: 1,
             cells,
         }];
-        let summaries = aggregate_summaries(&combos, &prs, MatrixMode::Exec);
+        let names: Vec<String> = combos.iter().map(|c| c.name.clone()).collect();
+        let summaries = aggregate_summaries(&names, &prs, MatrixMode::Exec);
         let scope_row = summaries.iter().find(|r| r.combo == "scope").unwrap();
         assert!(scope_row.disqualified);
         assert!(

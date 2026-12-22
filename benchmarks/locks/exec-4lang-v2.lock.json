@@ -2,7 +2,7 @@
   "schema_version": 2,
   "suite_name": "exec-4lang-v2",
   "config_path": "benchmarks/configs/exec-4lang.toml",
-  "config_hash": "372bbc66d71f04e48d6a22e56e53b94630b88dc3af0e19ac93b478bf7d1bb927",
+  "config_hash": "1262b73d5e176c9576ca1a7f074ab81bccdc5252bfe040b6e24dd435baaab93c",
   "locked_at_utc": "2026-12-22T20:42:00Z",
   "repos": {
     "fastapi": [

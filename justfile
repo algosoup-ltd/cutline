@@ -14,26 +14,26 @@ test:
 
 arch-check:
     @echo "Checking strict crate dependency DAG (zero grammars in core modules, zero sideways module imports, isolated adapters)..."
-    @for core_mod in cutline-graph cutline-tia cutline-scope cutline-shard cutline-matrix; do \
+    @for core_mod in cutline-graph cutline-tia cutline-scope cutline-shard cutline-optimise cutline-matrix; do \
         if cargo tree -p "$core_mod" --edges normal 2>/dev/null | grep -E "tree-sitter|cutline-adapter-"; then \
             echo "ERROR: $core_mod must never depend on Tree-sitter grammars or language adapters"; \
             exit 1; \
         fi; \
     done
-    @if cargo tree -p cutline-scope --edges normal 2>/dev/null | grep -E "cutline-tia|cutline-shard"; then \
-        echo "ERROR: cutline-scope must never import cutline-tia or cutline-shard"; \
+    @if cargo tree -p cutline-scope --edges normal 2>/dev/null | grep -E "cutline-tia|cutline-shard|cutline-optimise"; then \
+        echo "ERROR: cutline-scope must never import cutline-tia, cutline-shard, or cutline-optimise"; \
         exit 1; \
     fi
-    @if cargo tree -p cutline-tia --edges normal 2>/dev/null | grep -E "cutline-scope|cutline-shard"; then \
-        echo "ERROR: cutline-tia must never import cutline-scope or cutline-shard"; \
+    @if cargo tree -p cutline-tia --edges normal 2>/dev/null | grep -E "cutline-scope|cutline-shard|cutline-optimise"; then \
+        echo "ERROR: cutline-tia must never import cutline-scope, cutline-shard, or cutline-optimise"; \
         exit 1; \
     fi
-    @if cargo tree -p cutline-shard --edges normal 2>/dev/null | grep -E "cutline-graph|cutline-tia|cutline-scope"; then \
-        echo "ERROR: cutline-shard must never import cutline-graph, cutline-tia, or cutline-scope"; \
+    @if cargo tree -p cutline-shard --edges normal 2>/dev/null | grep -E "cutline-graph|cutline-tia|cutline-scope|cutline-optimise"; then \
+        echo "ERROR: cutline-shard must never import cutline-graph, cutline-tia, cutline-scope, or cutline-optimise"; \
         exit 1; \
     fi
     @for crate in cutline-adapter-rust cutline-adapter-ts cutline-adapter-python cutline-adapter-go cutline-adapter-generic; do \
-        if cargo tree -p "$crate" --edges normal 2>/dev/null | grep -E "cutline-graph|cutline-tia|cutline-scope|cutline-shard|cutline-matrix|cutline-cli"; then \
+        if cargo tree -p "$crate" --edges normal 2>/dev/null | grep -E "cutline-graph|cutline-tia|cutline-scope|cutline-shard|cutline-optimise|cutline-matrix|cutline-cli"; then \
             echo "ERROR: $crate must depend only on cutline-core"; \
             exit 1; \
         fi; \
