@@ -1,6 +1,27 @@
 use crate::identifiers::{ContentHash, PackageId, RepoRelPath, SymbolId, TestId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// Traversal semantics controlling whether compile-time-only edges/symbols propagate taint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PropagationMode {
+    /// Runtime test impact (`cutline tia`): skips erased TypeScript `interface`/`type` edits and `import type` edges.
+    RuntimeOnly,
+    /// Build, lint, and typecheck scoping (`cutline scope`): follows `import type`, `interface`/`type` edits, and workspace package dependencies.
+    CompileAndRuntime,
+}
+
+/// Intra-repository and direct external dependency edges declared by a workspace package manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspacePackageDeps {
+    pub package: PackageId,
+    /// Direct workspace sibling packages this package depends on.
+    pub internal_deps: Vec<PackageId>,
+    /// Direct external dependency names declared in this package's manifest (normalised lowercase).
+    pub external_deps: BTreeSet<String>,
+}
 
 /// Kind of declared language symbol captured in the language-agnostic Graph IR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -111,4 +132,8 @@ pub struct FileFragment {
     pub symbol_refs: Vec<SymbolRef>,
     pub safety_triggers: Vec<SafetyTrigger>,
     pub parse_degraded: bool,
+    /// True when a Tree-sitter parse error occurred inside or adjacent to import/export/module
+    /// declarations (requiring fail-closed PackageFallback rather than WholeFile taint).
+    #[serde(default)]
+    pub parse_error_in_imports: bool,
 }

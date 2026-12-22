@@ -190,6 +190,7 @@ fn build_fresh_snapshot(repo_root: &Path) -> Result<GraphSnapshot, String> {
         git_rev: head,
         workspaces,
         fragments,
+        package_deps: Vec::new(),
         coverage_index: None,
     })
 }

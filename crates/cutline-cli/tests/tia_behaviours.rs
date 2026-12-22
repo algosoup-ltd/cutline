@@ -129,6 +129,7 @@ mod tests {
         cache_path: None,
         update_cache: false,
         package_filter: None,
+        workflow_file: None,
         config: &cfg,
         adapters: &adapters,
     })
@@ -144,6 +145,7 @@ mod tests {
         cache_path: None,
         update_cache: false,
         package_filter: None,
+        workflow_file: None,
         config: &cfg,
         adapters: &adapters,
     })
@@ -218,6 +220,7 @@ fn t3_and_t4_ts_barrel_aliases_and_fail_closed_triggers() {
         cache_path: Some(dir.path().join(".cutline/graph.bin.zst")),
         update_cache: true,
         package_filter: None,
+        workflow_file: None,
         config: &cfg,
         adapters: &adapters,
     })
@@ -243,6 +246,7 @@ fn t3_and_t4_ts_barrel_aliases_and_fail_closed_triggers() {
         cache_path: Some(dir.path().join(".cutline/graph.bin.zst")),
         update_cache: false,
         package_filter: None,
+        workflow_file: None,
         config: &cfg,
         adapters: &adapters,
     })
@@ -265,6 +269,7 @@ fn t3_and_t4_ts_barrel_aliases_and_fail_closed_triggers() {
         cache_path: None,
         update_cache: false,
         package_filter: None,
+        workflow_file: None,
         config: &cfg,
         adapters: &adapters,
     })
@@ -377,6 +382,7 @@ mod tests {
         cache_path: None,
         update_cache: false,
         package_filter: None,
+        workflow_file: None,
         config: &cfg,
         adapters: &adapters,
     })
@@ -467,6 +473,7 @@ describe('Card', () => { it('renders', () => { expect(Card).toBeDefined(); }); }
         cache_path: None,
         update_cache: false,
         package_filter: None,
+        workflow_file: None,
         config: &cfg,
         adapters: &adapters,
     })
@@ -495,6 +502,7 @@ export class AlbumService {
         cache_path: None,
         update_cache: false,
         package_filter: None,
+        workflow_file: None,
         config: &cfg,
         adapters: &adapters,
     })
@@ -528,6 +536,7 @@ export function renderLabel() { return new AlbumService().rename({ id: '1' }, 'x
         cache_path: None,
         update_cache: false,
         package_filter: None,
+        workflow_file: None,
         config: &cfg,
         adapters: &adapters,
     })
@@ -606,6 +615,7 @@ mod tests {
         cache_path: None,
         update_cache: false,
         package_filter: None,
+        workflow_file: None,
         config: &cfg,
         adapters: &adapters,
     })
@@ -673,6 +683,7 @@ fn m1_and_m2_python_barrel_conftest_subtree_and_importlib_fail_closed() {
         cache_path: None,
         update_cache: false,
         package_filter: None,
+        workflow_file: None,
         config: &cfg,
         adapters: &adapters,
     })
@@ -698,6 +709,7 @@ fn m1_and_m2_python_barrel_conftest_subtree_and_importlib_fail_closed() {
         cache_path: None,
         update_cache: false,
         package_filter: None,
+        workflow_file: None,
         config: &cfg,
         adapters: &adapters,
     })
@@ -723,6 +735,7 @@ fn m1_and_m2_python_barrel_conftest_subtree_and_importlib_fail_closed() {
         cache_path: None,
         update_cache: false,
         package_filter: None,
+        workflow_file: None,
         config: &cfg,
         adapters: &adapters,
     })
@@ -794,6 +807,7 @@ fn m3_go_packages_and_init_fail_closed() {
         cache_path: None,
         update_cache: false,
         package_filter: None,
+        workflow_file: None,
         config: &cfg,
         adapters: &adapters,
     })
@@ -919,6 +933,7 @@ fn w1a_workspace_scoped_fallback_isolated_foreign_dir_and_ancestor_cache() {
         cache_path: Some(cache_path.clone()),
         update_cache: true,
         package_filter: None,
+        workflow_file: None,
         config: &cfg,
         adapters: &adapters,
     })
@@ -940,6 +955,7 @@ fn w1a_workspace_scoped_fallback_isolated_foreign_dir_and_ancestor_cache() {
         cache_path: Some(cache_path.clone()),
         update_cache: true,
         package_filter: None,
+        workflow_file: None,
         config: &cfg,
         adapters: &adapters,
     })
@@ -956,6 +972,7 @@ fn w1a_workspace_scoped_fallback_isolated_foreign_dir_and_ancestor_cache() {
         cache_path: Some(cache_path.clone()),
         update_cache: false, // deliberately keep cache at c2 to prove multi-commit ancestor jump to c4!
         package_filter: None,
+        workflow_file: None,
         config: &cfg,
         adapters: &adapters,
     })
@@ -975,6 +992,7 @@ fn w1a_workspace_scoped_fallback_isolated_foreign_dir_and_ancestor_cache() {
         cache_path: Some(cache_path),
         update_cache: true,
         package_filter: None,
+        workflow_file: None,
         config: &cfg,
         adapters: &adapters,
     })
@@ -986,6 +1004,7 @@ fn w1a_workspace_scoped_fallback_isolated_foreign_dir_and_ancestor_cache() {
         cache_path: None,
         update_cache: false,
         package_filter: None,
+        workflow_file: None,
         config: &cfg,
         adapters: &adapters,
     })
@@ -1043,6 +1062,7 @@ fn w1b_gen2_coverage_selects_http_e2e_test_only_on_covered_line_change() {
         cache_path: Some(cache_path.clone()),
         update_cache: true,
         package_filter: None,
+        workflow_file: None,
         config: &cfg,
         adapters: &adapters,
     })
@@ -1085,6 +1105,7 @@ fn w1b_gen2_coverage_selects_http_e2e_test_only_on_covered_line_change() {
         cache_path: Some(cache_path.clone()),
         update_cache: false,
         package_filter: None,
+        workflow_file: None,
         config: &cfg,
         adapters: &adapters,
     })
@@ -1108,6 +1129,7 @@ fn w1b_gen2_coverage_selects_http_e2e_test_only_on_covered_line_change() {
         cache_path: Some(cache_path),
         update_cache: false,
         package_filter: None,
+        workflow_file: None,
         config: &cfg,
         adapters: &adapters,
     })
@@ -1294,7 +1316,6 @@ fn w2_matrix_exec_and_replay_ablation_with_100pct_bug_recall_and_worktree_cleanu
         timings_path: None,
         shard_sizing: ShardSizing::Fixed(2),
         shard_options: ShardPackOptions::default(),
-        baseline_wall_seconds: None,
         max_runs: 50,
         config: &cfg,
         adapters: &adapters,
@@ -1334,7 +1355,6 @@ fn w2_matrix_exec_and_replay_ablation_with_100pct_bug_recall_and_worktree_cleanu
         timings_path: None,
         shard_sizing: ShardSizing::Fixed(2),
         shard_options: ShardPackOptions::default(),
-        baseline_wall_seconds: Some(120.0),
         max_runs: 50,
         config: &cfg,
         adapters: &adapters,
@@ -1342,4 +1362,217 @@ fn w2_matrix_exec_and_replay_ablation_with_100pct_bug_recall_and_worktree_cleanu
     .unwrap();
     assert_eq!(replay_report.summary_rows.len(), 4);
     assert!(replay_report.prs[1].cells["tia"].cache_hit);
+    assert_eq!(
+        replay_report.timing_provenance,
+        cutline_core::matrix_report::TimingProvenance::StaticOnly
+    );
+    assert_eq!(replay_report.safe_winner, None);
+    assert_eq!(replay_report.prs[0].cells["tia"].wall_clock_ms, None);
+    assert_eq!(
+        replay_report.prs[0].cells["tia+shard"].predicted_skew_ratio,
+        None
+    );
+}
+
+// Guarded invariant: `cutline scope` computes transitive workspace packages via manifest deps,
+// skips untouched sibling crates, gates doc-only PRs (`should_run_ci = false`), and stays
+// completely independent of `cutline tia`.
+#[test]
+fn cutline_scope_and_smart_fallbacks_end_to_end() {
+    use cutline_core::scope_plan::{ScopeMode, ScopeTarget};
+    use cutline_scope::{ScopeRequest, analyse_scope};
+
+    let dir = tempdir().unwrap();
+    git(dir.path(), &["init"]);
+    git(dir.path(), &["config", "user.email", "test@cutline.dev"]);
+    git(dir.path(), &["config", "user.name", "Cutline Test"]);
+
+    fs::create_dir_all(dir.path().join("crates/core/src")).unwrap();
+    fs::create_dir_all(dir.path().join("crates/api/src")).unwrap();
+    fs::create_dir_all(dir.path().join("crates/unrelated/src")).unwrap();
+    fs::create_dir_all(dir.path().join(".github/workflows")).unwrap();
+    fs::create_dir_all(dir.path().join("crates/core/tests")).unwrap();
+
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/core\", \"crates/api\", \"crates/unrelated\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("crates/core/Cargo.toml"),
+        "[package]\nname = \"ws-core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("crates/api/Cargo.toml"),
+        "[package]\nname = \"ws-api\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nws-core = { path = \"../core\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("crates/unrelated/Cargo.toml"),
+        "[package]\nname = \"ws-unrelated\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("crates/core/src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n#[cfg(test)]\nmod t { #[test] fn ok() { assert_eq!(super::add(1, 2), 3); } }\n",
+    )
+    .unwrap();
+    // Macro-only integration test (reproduces ripgrep `tests/feature.rs` `rgtest!(...);` class!)
+    fs::write(
+        dir.path().join("crates/core/tests/macro_it.rs"),
+        "macro_rules! mytest { ($name:ident) => { #[test] fn $name() {} }; }\nmytest!(first_case);\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("crates/api/src/lib.rs"),
+        "pub fn call() -> i32 { ws_core::add(2, 3) }\n#[cfg(test)]\nmod t { #[test] fn ok() { assert_eq!(super::call(), 5); } }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("crates/unrelated/src/lib.rs"),
+        "pub fn solo() -> i32 { 42 }\n#[cfg(test)]\nmod t { #[test] fn ok() { assert_eq!(super::solo(), 42); } }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join(".github/workflows/release.yml"),
+        "name: Release\non:\n  release:\n    types: [published]\n  workflow_dispatch:\njobs:\n  pub:\n    runs-on: ubuntu-latest\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("README.md"), "# Demo\n").unwrap();
+
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "initial"]);
+    let c0 = git(dir.path(), &["rev-parse", "HEAD"]);
+
+    // Commit 1: edit ws-core -> scope must select ws-core + ws-api and skip ws-unrelated!
+    fs::write(
+        dir.path().join("crates/core/src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a + b + 0 }\n#[cfg(test)]\nmod t { #[test] fn ok() { assert_eq!(super::add(1, 2), 3); } }\n",
+    )
+    .unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "edit ws-core"]);
+    let c1 = git(dir.path(), &["rev-parse", "HEAD"]);
+
+    // Commit 2: edit release.yml (non-PR workflow) + README.md -> zero fallback, should_run_ci = false!
+    fs::write(
+        dir.path().join(".github/workflows/release.yml"),
+        "name: Release v2\non:\n  release:\n    types: [published]\n  workflow_dispatch:\njobs:\n  pub:\n    runs-on: ubuntu-latest\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("README.md"), "# Demo updated\n").unwrap();
+    git(dir.path(), &["add", "."]);
+    git(
+        dir.path(),
+        &["commit", "-m", "update release workflow and readme"],
+    );
+    let c2 = git(dir.path(), &["rev-parse", "HEAD"]);
+
+    // Commit 3: edit macro-only integration test `crates/core/tests/macro_it.rs` (ripgrep class!)
+    fs::write(
+        dir.path().join("crates/core/tests/macro_it.rs"),
+        "macro_rules! mytest { ($name:ident) => { #[test] fn $name() {} }; }\nmytest!(first_case);\nmytest!(second_case);\n",
+    )
+    .unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "add macro integration test"]);
+    let c3 = git(dir.path(), &["rev-parse", "HEAD"]);
+
+    let rust_adapter = RustAdapter;
+    let generic_adapter = GenericFallbackAdapter;
+    let adapters: Vec<&dyn LanguageAdapter> = vec![&rust_adapter, &generic_adapter];
+    let cfg = CutlineConfig::default();
+
+    // 1. Scope on c0..c1 selects ws-core + ws-api and skips ws-unrelated.
+    let scope1 = analyse_scope(&ScopeRequest {
+        repo_root: dir.path(),
+        base_rev: &c0,
+        head_rev: &c1,
+        target: ScopeTarget::Build,
+        cache_path: None,
+        update_cache: false,
+        package_filter: None,
+        workflow_file: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(scope1.mode, ScopeMode::Scoped);
+    assert!(scope1.should_run_ci);
+    assert_eq!(scope1.total_packages, 3);
+    assert_eq!(scope1.affected_packages.len(), 2);
+    assert!(
+        scope1
+            .affected_packages
+            .iter()
+            .any(|p| p.as_str() == "ws-core")
+    );
+    assert!(
+        scope1
+            .affected_packages
+            .iter()
+            .any(|p| p.as_str() == "ws-api")
+    );
+    assert!(
+        !scope1
+            .affected_packages
+            .iter()
+            .any(|p| p.as_str() == "ws-unrelated")
+    );
+
+    // 2. Unrelated release workflow + README triggers zero fallback and gates CI off.
+    let scope2 = analyse_scope(&ScopeRequest {
+        repo_root: dir.path(),
+        base_rev: &c1,
+        head_rev: &c2,
+        target: ScopeTarget::All,
+        cache_path: None,
+        update_cache: false,
+        package_filter: None,
+        workflow_file: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(scope2.mode, ScopeMode::Scoped);
+    assert!(!scope2.should_run_ci);
+    assert!(scope2.affected_packages.is_empty());
+
+    let tia2 = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &c1,
+        head_rev: &c2,
+        cache_path: None,
+        update_cache: false,
+        package_filter: None,
+        workflow_file: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(tia2.mode, SelectionMode::Selected);
+    assert!(tia2.selected_tests.is_empty());
+
+    // 3. Macro-only Rust integration test edit is NEVER marked no-op (fixes ripgrep 3e85c6c1 class).
+    let tia3 = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &c2,
+        head_rev: &c3,
+        cache_path: None,
+        update_cache: false,
+        package_filter: None,
+        workflow_file: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(tia3.mode, SelectionMode::Selected);
+    assert!(
+        tia3.selected_tests
+            .iter()
+            .any(|t| t.file.as_str() == "crates/core/tests/macro_it.rs"),
+        "macro-only integration test must be selected, got: {:?}",
+        tia3.selected_tests
+    );
 }

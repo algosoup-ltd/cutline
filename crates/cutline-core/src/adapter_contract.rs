@@ -1,6 +1,7 @@
 use crate::cutline_config::CutlineConfig;
-use crate::graph_ir::{FileFragment, TestUnit};
+use crate::graph_ir::{FileFragment, TestUnit, WorkspacePackageDeps};
 use crate::identifiers::{PackageId, RepoRelPath};
+use crate::scope_plan::ScopeTarget;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -88,8 +89,26 @@ pub struct ExecSpec {
     pub coalesced_to_files: bool,
 }
 
+/// Outcome of comparing `base` vs `head` lockfile bytes inside a language adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockfileDiffOutcome {
+    /// Exact external/workspace package names whose resolved version/graph changed (normalised lowercase).
+    /// Set `includes_reverse_closure = true` ONLY when the lockfile parser walked transitive
+    /// reverse dependencies inside the lockfile up to top-level/workspace dependents (e.g. `Cargo.lock`,
+    /// `uv.lock`); when `false`, EVERY changed name must match a known workspace consumer or the
+    /// graph engine fails closed.
+    ChangedDeps {
+        deps: BTreeSet<String>,
+        includes_reverse_closure: bool,
+    },
+    /// Lockfile bytes differed only in non-dependency metadata/formatting.
+    NoSemanticChange,
+    /// Lockfile format unsupported, unparseable, or globally invalidating — caller must fail closed.
+    FailClosed { reason: String },
+}
+
 /// Narrow plug-in contract isolating all language syntax, import resolution, and runner flags
-/// from Cutline's language-agnostic acceleration modules (`tia`, `shard`, `filter`, `matrix`).
+/// from Cutline's language-agnostic acceleration modules (`graph`, `tia`, `scope`, `shard`, `matrix`).
 pub trait LanguageAdapter: Send + Sync {
     /// Stable adapter identifier (`"rust"`, `"ts"`, `"generic"`).
     fn id(&self) -> &'static str;
@@ -101,7 +120,7 @@ pub trait LanguageAdapter: Send + Sync {
     fn owns_file(&self, path: &RepoRelPath) -> bool;
 
     /// Extracts a language-agnostic `FileFragment` from raw in-memory `source` bytes.
-    /// Takes bytes directly so `cutline tia` can analyse `base` and `head` git blobs without
+    /// Takes bytes directly so `cutline-graph` can analyse `base` and `head` git blobs without
     /// mutating the working tree.
     fn extract_fragment(
         &self,
@@ -122,4 +141,42 @@ pub trait LanguageAdapter: Send + Sync {
         options: &CommandBuildOptions,
         config: &CutlineConfig,
     ) -> Result<Vec<ExecSpec>, AdapterError>;
+
+    /// Extracts intra-repo workspace dependencies and direct external manifest dependencies for
+    /// each workspace owned by this adapter (powers both `cutline scope` and lockfile dep-diff scoping).
+    fn extract_workspace_deps(
+        &self,
+        _repo_root: &Path,
+        _workspaces: &[AdapterMatch],
+    ) -> Result<Vec<WorkspacePackageDeps>, AdapterError> {
+        Ok(Vec::new())
+    }
+
+    /// Computes external package names modified between `base_bytes` and `head_bytes` for a
+    /// lockfile owned by this ecosystem. Defaults to `FailClosed` so unimplemented lockfiles stay safe.
+    fn diff_lockfile(
+        &self,
+        _path: &RepoRelPath,
+        _base_bytes: Option<&[u8]>,
+        _head_bytes: Option<&[u8]>,
+    ) -> LockfileDiffOutcome {
+        LockfileDiffOutcome::FailClosed {
+            reason: "adapter does not implement lockfile diffing".to_owned(),
+        }
+    }
+
+    /// Builds native build, lint, and typecheck commands for `cutline scope --exec`.
+    /// When `run_all` is true (e.g. `ScopeMode::FullFallback`), implementations MUST emit
+    /// whole-workspace commands even when `changed_files` and `affected_files` are empty.
+    fn build_scope_commands(
+        &self,
+        _workspace: &AdapterMatch,
+        _target: ScopeTarget,
+        _changed_files: &[RepoRelPath],
+        _affected_files: &[RepoRelPath],
+        _run_all: bool,
+        _config: &CutlineConfig,
+    ) -> Result<Vec<ExecSpec>, AdapterError> {
+        Ok(Vec::new())
+    }
 }

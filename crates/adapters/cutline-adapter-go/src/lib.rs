@@ -2,17 +2,22 @@ pub mod go_ast_extractor;
 pub mod go_command_builder;
 pub mod go_import_resolver;
 pub mod go_safety_rules;
+pub mod go_scope_and_lockfile;
 pub mod go_workspace;
 
 use crate::go_ast_extractor::extract_go_fragment;
 use crate::go_command_builder::build_go_test_commands;
+use crate::go_scope_and_lockfile::{
+    build_go_scope_commands, diff_go_sum, extract_go_workspace_deps,
+};
 use crate::go_workspace::detect_go_workspaces;
 use cutline_core::adapter_contract::{
-    AdapterError, AdapterMatch, CommandBuildOptions, ExecSpec, LanguageAdapter,
+    AdapterError, AdapterMatch, CommandBuildOptions, ExecSpec, LanguageAdapter, LockfileDiffOutcome,
 };
 use cutline_core::cutline_config::CutlineConfig;
-use cutline_core::graph_ir::{FileFragment, TestUnit};
+use cutline_core::graph_ir::{FileFragment, TestUnit, WorkspacePackageDeps};
 use cutline_core::identifiers::RepoRelPath;
+use cutline_core::scope_plan::ScopeTarget;
 use std::path::Path;
 
 pub struct GoAdapter;
@@ -55,6 +60,42 @@ impl LanguageAdapter for GoAdapter {
             selected_tests,
             all_workspace_tests,
             options,
+            config,
+        )
+    }
+
+    fn extract_workspace_deps(
+        &self,
+        repo_root: &Path,
+        workspaces: &[AdapterMatch],
+    ) -> Result<Vec<WorkspacePackageDeps>, AdapterError> {
+        extract_go_workspace_deps(repo_root, workspaces)
+    }
+
+    fn diff_lockfile(
+        &self,
+        path: &RepoRelPath,
+        base_bytes: Option<&[u8]>,
+        head_bytes: Option<&[u8]>,
+    ) -> LockfileDiffOutcome {
+        diff_go_sum(path, base_bytes, head_bytes)
+    }
+
+    fn build_scope_commands(
+        &self,
+        workspace: &AdapterMatch,
+        target: ScopeTarget,
+        changed_files: &[RepoRelPath],
+        affected_files: &[RepoRelPath],
+        run_all: bool,
+        config: &CutlineConfig,
+    ) -> Result<Vec<ExecSpec>, AdapterError> {
+        build_go_scope_commands(
+            workspace,
+            target,
+            changed_files,
+            affected_files,
+            run_all,
             config,
         )
     }

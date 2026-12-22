@@ -1,0 +1,18 @@
+[package]
+name = "cutline-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cutline-core = { path = "../cutline-core" }
+globset.workspace = true
+ignore.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

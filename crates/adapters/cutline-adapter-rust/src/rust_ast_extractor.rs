@@ -33,6 +33,7 @@ pub fn extract_rust_fragment(
             symbol_refs: Vec::new(),
             safety_triggers,
             parse_degraded: false,
+            parse_error_in_imports: false,
         });
     }
 
@@ -58,11 +59,13 @@ pub fn extract_rust_fragment(
             symbol_refs: Vec::new(),
             safety_triggers,
             parse_degraded: true,
+            parse_error_in_imports: true,
         });
     };
 
     let root = tree.root_node();
     let parse_degraded = root.has_error();
+    let parse_error_in_imports = parse_degraded && rust_has_import_region_error(root);
     let crate_map = parse_workspace_crates_map(workspace);
 
     let mut ctx = ExtractContext {
@@ -112,6 +115,7 @@ pub fn extract_rust_fragment(
         symbol_refs: ctx.symbol_refs,
         safety_triggers,
         parse_degraded,
+        parse_error_in_imports,
     })
 }
 
@@ -332,7 +336,15 @@ fn extract_items_in_scope<'a>(
                 }
                 collect_non_comment_tokens(node, ctx.source, &mut ctx.top_level_tokens);
             }
-            _ => {}
+            _ => {
+                // Fail-closed: any other top-level node (e.g. `expression_statement` wrapping a
+                // macro call like `rgtest!(...);`, `macro_definition`, `union_item`, `foreign_mod_item`)
+                // MUST contribute to `top_level_tokens` so edits are never silently marked no-op.
+                for a in &attrs {
+                    collect_non_comment_tokens(*a, ctx.source, &mut ctx.top_level_tokens);
+                }
+                collect_non_comment_tokens(node, ctx.source, &mut ctx.top_level_tokens);
+            }
         }
     }
 
@@ -686,6 +698,23 @@ fn top_level_rust_integration_test_stem(
         return None;
     }
     Some(stem.to_owned())
+}
+
+fn rust_has_import_region_error(root: Node<'_>) -> bool {
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        if child.is_error() || child.is_missing() {
+            return true;
+        }
+        if matches!(
+            child.kind(),
+            "use_declaration" | "mod_item" | "extern_crate_declaration"
+        ) && child.has_error()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn node_text<'a>(node: Node<'a>, source: &'a [u8]) -> &'a str {

@@ -134,7 +134,6 @@ pub fn run_matrix_command(args: &MatrixArgs) -> i32 {
         timings_path: args.timings.clone(),
         shard_sizing,
         shard_options,
-        baseline_wall_seconds: args.baseline_wall_seconds,
         max_runs: args.max_runs,
         config: &config,
         adapters: &adapters,

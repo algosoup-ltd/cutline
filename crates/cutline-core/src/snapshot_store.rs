@@ -1,5 +1,5 @@
 use crate::adapter_contract::AdapterMatch;
-use crate::graph_ir::FileFragment;
+use crate::graph_ir::{FileFragment, WorkspacePackageDeps};
 use crate::identifiers::{RepoRelPath, TestId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -9,7 +9,7 @@ use std::path::Path;
 use thiserror::Error;
 
 pub const SNAPSHOT_MAGIC: &[u8; 4] = b"CTLN";
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 3;
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
 #[derive(Debug, Error)]
@@ -50,6 +50,8 @@ pub struct GraphSnapshot {
     pub git_rev: String,
     pub workspaces: Vec<AdapterMatch>,
     pub fragments: BTreeMap<RepoRelPath, FileFragment>,
+    #[serde(default)]
+    pub package_deps: Vec<WorkspacePackageDeps>,
     #[serde(default)]
     pub coverage_index: Option<CoverageIndex>,
 }
@@ -216,8 +218,10 @@ mod tests {
                         },
                     ],
                     parse_degraded: false,
+                    parse_error_in_imports: false,
                 },
             )]),
+            package_deps: Vec::new(),
             coverage_index: None,
         }
     }

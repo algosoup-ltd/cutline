@@ -2,7 +2,9 @@
 resolver = "2"
 members = [
   "crates/cutline-core",
+  "crates/cutline-graph",
   "crates/cutline-tia",
+  "crates/cutline-scope",
   "crates/cutline-shard",
   "crates/cutline-matrix",
   "crates/adapters/cutline-adapter-generic",

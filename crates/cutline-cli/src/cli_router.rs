@@ -13,15 +13,17 @@ pub struct CutlineCli {
 pub enum CutlineCommand {
     /// Compute symbol/file blast radius for `base..head` and select/run minimal safe tests.
     Tia(TiaArgs),
+    /// Compute transitive affected packages/files and job-gating outputs for build, lint, and typecheck.
+    Scope(ScopeArgs),
     /// Partition tests across parallel runners using historical EWMA timings (LPT bin-packing).
     Shard(ShardArgs),
     /// Ingest JUnit XML, CTRF JSON, or `go test -json` reports into `.cutline/timings.bin.zst`.
     Timings(TimingsArgs),
     /// Ingest dynamic per-test coverage reports into `.cutline/graph.bin.zst` (Gen 2 hybrid TIA).
     Coverage(CoverageArgs),
-    /// Run `2^k` empirical ablations (`baseline`, `tia`, `shard`, `tia+shard`) on real PRs.
+    /// Run `2^k` empirical ablations (`scope`, `tia`, `shard`) on real PRs.
     Matrix(MatrixArgs),
-    /// Emit JSON schemas for Cutline's public contracts (`selection-plan`, `shard-plan`, `matrix-report`, `config`).
+    /// Emit JSON schemas for Cutline's public contracts (`selection-plan`, `scope-plan`, `shard-plan`, `matrix-report`, `config`).
     Schema(SchemaArgs),
 }
 
@@ -42,6 +44,10 @@ pub struct TiaArgs {
     /// Restrict analysis/execution to a matching package or workspace directory prefix (e.g. `server`).
     #[arg(long)]
     pub package: Option<String>,
+
+    /// Executing workflow ref (e.g. `$GITHUB_WORKFLOW_REF` or `.github/workflows/ci.yml`) for active-workflow scoping.
+    #[arg(long)]
+    pub workflow_file: Option<String>,
 
     /// Path to binary graph cache snapshot (default: `<repo>/.cutline/graph.bin.zst`).
     #[arg(long)]
@@ -64,6 +70,57 @@ pub struct TiaArgs {
     pub shadow: bool,
 
     /// Emit machine-readable `SelectionPlan` JSON to stdout.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Write Markdown summary table to `$GITHUB_STEP_SUMMARY` (when set) or stderr.
+    #[arg(long)]
+    pub summary: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ScopeArgs {
+    /// Base git revision (e.g. `origin/main` or parent commit SHA).
+    #[arg(long)]
+    pub base: String,
+
+    /// Head git revision (default: `HEAD`).
+    #[arg(long, default_value = "HEAD")]
+    pub head: String,
+
+    /// Path to target git repository (default: current directory).
+    #[arg(long, default_value = ".")]
+    pub repo: PathBuf,
+
+    /// Scope check target: `all`, `build`, `lint`, or `typecheck`.
+    #[arg(long, default_value = "all")]
+    pub target: String,
+
+    /// Restrict analysis/execution to a matching package or workspace directory prefix.
+    #[arg(long)]
+    pub package: Option<String>,
+
+    /// Executing workflow ref (`$GITHUB_WORKFLOW_REF` or `.github/workflows/ci.yml`) for active-workflow scoping.
+    #[arg(long)]
+    pub workflow_file: Option<String>,
+
+    /// Path to binary graph cache snapshot (default: `<repo>/.cutline/graph.bin.zst`).
+    #[arg(long)]
+    pub cache: Option<PathBuf>,
+
+    /// Disable reading or writing the binary graph cache snapshot.
+    #[arg(long)]
+    pub no_cache: bool,
+
+    /// Persist a refreshed graph snapshot after indexing.
+    #[arg(long)]
+    pub update_cache: bool,
+
+    /// Execute the scoped build/lint/typecheck commands directly.
+    #[arg(long)]
+    pub exec: bool,
+
+    /// Emit machine-readable `ScopePlan` JSON to stdout.
     #[arg(long)]
     pub json: bool,
 
@@ -244,8 +301,8 @@ pub struct MatrixArgs {
     #[arg(long)]
     pub latest: Option<usize>,
 
-    /// Comma-separated standalone modules to ablate via `2^k` power set (default: `tia,shard`).
-    #[arg(long, default_value = "tia,shard")]
+    /// Comma-separated standalone modules to ablate via `2^k` power set (default: `scope,tia,shard`).
+    #[arg(long, default_value = "scope,tia,shard")]
     pub modules: String,
 
     /// Execution mode: `replay` (fast corpus evaluation) or `exec` (live isolated worktree execution).
@@ -272,17 +329,13 @@ pub struct MatrixArgs {
     #[arg(long, default_value_t = 8)]
     pub max_shards: usize,
 
-    /// Fixed runner boot overhead in seconds for boot-aware `--shards auto` & Amdahl projection.
+    /// Fixed runner boot overhead in seconds for boot-aware `--shards auto`.
     #[arg(long)]
     pub boot_seconds: Option<u64>,
 
     /// Boulder-splitting threshold multiplier (`file_duration > ratio * budget`).
     #[arg(long)]
     pub boulder_ratio: Option<f64>,
-
-    /// Optional baseline GHA wall-clock duration in seconds for Amdahl projection in `replay` mode.
-    #[arg(long)]
-    pub baseline_wall_seconds: Option<f64>,
 
     /// Path to graph snapshot cache (default: `<repo>/.cutline/graph.bin.zst`).
     #[arg(long)]

@@ -1,4 +1,4 @@
-use cutline_core::graph_ir::{FileFragment, ImportEdge, SymbolDecl, SymbolKind};
+use cutline_core::graph_ir::{FileFragment, ImportEdge, PropagationMode, SymbolDecl, SymbolKind};
 use cutline_core::identifiers::SymbolId;
 use std::collections::BTreeMap;
 
@@ -16,8 +16,18 @@ pub enum FileDiffOutcome {
     WholeFileChanged { reason: String },
 }
 
-/// Compares `base` and `head` AST fragments using trivia-stripped `ast_body_hash` digests.
+/// Compares `base` and `head` AST fragments under `PropagationMode::RuntimeOnly` (for `cutline tia`).
 pub fn diff_fragments(base: Option<&FileFragment>, head: Option<&FileFragment>) -> FileDiffOutcome {
+    diff_fragments_for_mode(base, head, PropagationMode::RuntimeOnly)
+}
+
+/// Compares `base` and `head` AST fragments using trivia-stripped `ast_body_hash` digests,
+/// respecting `mode` for compile-time-only TypeScript `interface`/`type` edits and `import type`.
+pub fn diff_fragments_for_mode(
+    base: Option<&FileFragment>,
+    head: Option<&FileFragment>,
+    mode: PropagationMode,
+) -> FileDiffOutcome {
     let (Some(base), Some(head)) = (base, head) else {
         let reason = match (base, head) {
             (None, Some(_)) => "file added",
@@ -46,11 +56,17 @@ pub fn diff_fragments(base: Option<&FileFragment>, head: Option<&FileFragment>) 
         };
     }
 
-    let base_runtime_imports: Vec<&ImportEdge> =
-        base.imports.iter().filter(|e| !e.is_type_only).collect();
-    let head_runtime_imports: Vec<&ImportEdge> =
-        head.imports.iter().filter(|e| !e.is_type_only).collect();
-    if base_runtime_imports != head_runtime_imports {
+    let imports_changed = match mode {
+        PropagationMode::RuntimeOnly => {
+            let base_runtime: Vec<&ImportEdge> =
+                base.imports.iter().filter(|e| !e.is_type_only).collect();
+            let head_runtime: Vec<&ImportEdge> =
+                head.imports.iter().filter(|e| !e.is_type_only).collect();
+            base_runtime != head_runtime
+        }
+        PropagationMode::CompileAndRuntime => base.imports != head.imports,
+    };
+    if imports_changed {
         return FileDiffOutcome::WholeFileChanged {
             reason: "module imports or re-exports changed".to_owned(),
         };
@@ -99,17 +115,20 @@ pub fn diff_fragments(base: Option<&FileFragment>, head: Option<&FileFragment>) 
     }
 
     // TypeScript erases `interface` and `type` aliases completely at runtime (`enum` emits JS
-    // and is SymbolKind::Enum, so it stays runtime-tainting). Only `.test-d.ts` type-test files
-    // care about pure type-only edits.
-    let is_ts_type_test =
-        head.path.as_str().ends_with(".test-d.ts") || head.path.as_str().ends_with(".test-d.tsx");
-    if head.language == "ts"
-        && !is_ts_type_test
-        && changed
-            .iter()
-            .all(|s| matches!(s.kind, SymbolKind::Interface | SymbolKind::TypeAlias))
-    {
-        return FileDiffOutcome::NoSemanticChange;
+    // and is SymbolKind::Enum, so it stays runtime-tainting). Under `RuntimeOnly` (TIA), skip
+    // pure type edits outside `.test-d.ts`; under `CompileAndRuntime` (Scope), keep them so
+    // `tsc` and type-aware linters always check downstream consumers.
+    if mode == PropagationMode::RuntimeOnly {
+        let is_ts_type_test = head.path.as_str().ends_with(".test-d.ts")
+            || head.path.as_str().ends_with(".test-d.tsx");
+        if head.language == "ts"
+            && !is_ts_type_test
+            && changed
+                .iter()
+                .all(|s| matches!(s.kind, SymbolKind::Interface | SymbolKind::TypeAlias))
+        {
+            return FileDiffOutcome::NoSemanticChange;
+        }
     }
 
     FileDiffOutcome::SymbolsChanged {
@@ -125,73 +144,82 @@ mod tests {
     use cutline_core::identifiers::{ContentHash, PackageId, RepoRelPath};
 
     fn make_fragment(
+        path_str: &str,
+        language: &str,
         file_bytes: &[u8],
-        top_hash: &[u8],
-        square_hash: &[u8],
-        sqrt_hash: &[u8],
+        symbols: Vec<SymbolDecl>,
     ) -> FileFragment {
-        let path = RepoRelPath::parse("src/math.rs").unwrap();
+        let path = RepoRelPath::parse(path_str).unwrap();
         FileFragment {
-            path: path.clone(),
-            package: PackageId::new("math"),
-            language: "rust".to_owned(),
+            path,
+            package: PackageId::new("pkg"),
+            language: language.to_owned(),
             file_hash: ContentHash::hash_bytes(file_bytes),
-            top_level_hash: ContentHash::hash_bytes(top_hash),
+            top_level_hash: ContentHash::hash_bytes(b"top"),
             is_test_file: false,
-            symbols: vec![
-                SymbolDecl {
-                    id: SymbolId::new(&path, "square"),
-                    name: "square".to_owned(),
-                    kind: SymbolKind::Function,
-                    ast_body_hash: ContentHash::hash_bytes(square_hash),
-                    is_exported: true,
-                    is_test: false,
-                    start_line: 1,
-                    end_line: 3,
-                },
-                SymbolDecl {
-                    id: SymbolId::new(&path, "sqrt"),
-                    name: "sqrt".to_owned(),
-                    kind: SymbolKind::Function,
-                    ast_body_hash: ContentHash::hash_bytes(sqrt_hash),
-                    is_exported: true,
-                    is_test: false,
-                    start_line: 5,
-                    end_line: 7,
-                },
-            ],
+            symbols,
             tests: Vec::new(),
             imports: Vec::new(),
             symbol_refs: Vec::new(),
             safety_triggers: Vec::new(),
             parse_degraded: false,
+            parse_error_in_imports: false,
         }
     }
 
     #[test]
     fn comment_only_edit_reports_no_semantic_change() {
-        let base = make_fragment(b"fn square() {}", b"top", b"sq", b"rt");
-        let head = make_fragment(b"// comment\nfn square() {}", b"top", b"sq", b"rt");
+        let path = RepoRelPath::parse("src/math.rs").unwrap();
+        let sym = SymbolDecl {
+            id: SymbolId::new(&path, "square"),
+            name: "square".to_owned(),
+            kind: SymbolKind::Function,
+            ast_body_hash: ContentHash::hash_bytes(b"sq"),
+            is_exported: true,
+            is_test: false,
+            start_line: 1,
+            end_line: 3,
+        };
+        let base = make_fragment("src/math.rs", "rust", b"fn square() {}", vec![sym.clone()]);
+        let head = make_fragment("src/math.rs", "rust", b"// doc\nfn square() {}", vec![sym]);
         assert_eq!(
             diff_fragments(Some(&base), Some(&head)),
             FileDiffOutcome::NoSemanticChange
         );
     }
 
+    /// Guarded invariant: TypeScript interface edits are ignored for runtime tests (`RuntimeOnly`)
+    /// yet propagate for build/typecheck (`CompileAndRuntime`).
     #[test]
-    fn single_symbol_edit_isolates_only_changed_symbol() {
-        let base = make_fragment(b"v1", b"top", b"x*x", b"x.sqrt()");
-        let head = make_fragment(b"v2", b"top", b"x*x+1", b"x.sqrt()");
-        match diff_fragments(Some(&base), Some(&head)) {
+    fn ts_interface_edit_diverges_between_runtime_and_compile_modes() {
+        let path = RepoRelPath::parse("src/types.ts").unwrap();
+        let iface_v1 = SymbolDecl {
+            id: SymbolId::new(&path, "UserDto"),
+            name: "UserDto".to_owned(),
+            kind: SymbolKind::Interface,
+            ast_body_hash: ContentHash::hash_bytes(b"id:string"),
+            is_exported: true,
+            is_test: false,
+            start_line: 1,
+            end_line: 3,
+        };
+        let iface_v2 = SymbolDecl {
+            ast_body_hash: ContentHash::hash_bytes(b"id:number"),
+            ..iface_v1.clone()
+        };
+        let base = make_fragment("src/types.ts", "ts", b"v1", vec![iface_v1]);
+        let head = make_fragment("src/types.ts", "ts", b"v2", vec![iface_v2]);
+
+        assert_eq!(
+            diff_fragments_for_mode(Some(&base), Some(&head), PropagationMode::RuntimeOnly),
+            FileDiffOutcome::NoSemanticChange
+        );
+        assert!(matches!(
+            diff_fragments_for_mode(Some(&base), Some(&head), PropagationMode::CompileAndRuntime),
             FileDiffOutcome::SymbolsChanged {
-                changed_symbols,
-                has_exported_change,
-            } => {
-                assert_eq!(changed_symbols.len(), 1);
-                assert_eq!(changed_symbols[0].name, "square");
-                assert!(has_exported_change);
+                has_exported_change: true,
+                ..
             }
-            other => panic!("expected SymbolsChanged, got {other:?}"),
-        }
+        ));
     }
 }

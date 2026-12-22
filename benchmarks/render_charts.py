@@ -55,12 +55,14 @@ def get_combo_row(repo: dict[str, Any], combo: str) -> dict[str, Any]:
     raise ValueError(f"Combo {combo!r} missing for repo {repo.get('repo_id')}")
 
 
-def get_safe_winner(repo: dict[str, Any]) -> str:
-    if "safe_winner" in repo and repo["safe_winner"]:
+def get_safe_winner(repo: dict[str, Any]) -> str | None:
+    if repo.get("safe_winner"):
         return str(repo["safe_winner"])
     if "matrix_report" in repo and isinstance(repo["matrix_report"], dict):
-        return str(repo["matrix_report"].get("safe_winner", "baseline"))
-    return "baseline"
+        w = repo["matrix_report"].get("safe_winner")
+        if w:
+            return str(w)
+    return None
 
 
 def format_date(iso_ts: str) -> str:
@@ -75,6 +77,40 @@ def pct_bar(val: float, max_val: float, min_pct: float = 1.6) -> float:
     if max_val <= 0 or val <= 0:
         return 0.0
     return max(min_pct, min(100.0, (val / max_val) * 100.0))
+
+
+def get_repo_provenance(repo: dict[str, Any]) -> str:
+    if "timing_provenance" in repo:
+        return str(repo["timing_provenance"])
+    if "matrix_report" in repo and isinstance(repo["matrix_report"], dict):
+        return str(repo["matrix_report"].get("timing_provenance", "static_only"))
+    return "static_only"
+
+
+def assert_measured_live_snapshot(doc: dict[str, Any], suite: str) -> list[dict[str, Any]]:
+    """Honesty guard: refuses to render wall-clock minute/speedup charts from StaticOnly replay."""
+    live_repos = [
+        r for r in doc.get("repos", []) if get_repo_provenance(r) == "measured_live"
+    ]
+    if not live_repos:
+        raise SystemExit(
+            f"HONESTY GUARD: cannot render wall-clock suite '{suite}' from StaticOnly replay snapshot. "
+            "Use `--suite static` for static replay snapshots or supply a `--mode exec` (`measured_live`) snapshot."
+        )
+    return live_repos
+
+
+def assert_static_snapshot_is_honest(doc: dict[str, Any]) -> None:
+    """Honesty guard: ensures StaticOnly replay snapshots contain zero fabricated wall-clock timings."""
+    for repo in doc.get("repos", []):
+        if get_repo_provenance(repo) != "static_only":
+            continue
+        for row in get_summary_rows(repo):
+            if row.get("mean_wall_clock_ms") is not None or row.get("avg_skew_ratio") is not None:
+                raise SystemExit(
+                    f"HONESTY GUARD: StaticOnly repo '{repo.get('repo_id')}' row '{row.get('combo')}' "
+                    "contains non-null wall_clock_ms or avg_skew_ratio (synthetic projection detected)."
+                )
 
 
 def compute_corpus_totals(doc: dict[str, Any]) -> dict[str, Any]:
@@ -95,11 +131,11 @@ def compute_corpus_totals(doc: dict[str, Any]) -> dict[str, Any]:
         total_prs += prs
         for c in combos:
             r = get_combo_row(repo, c)
-            wall_ms[c] += float(r["mean_wall_clock_ms"]) * prs
-            compute_ms[c] += float(r["mean_compute_ms"]) * prs
-        w_row = get_combo_row(repo, winner)
-        safe_wall_ms += float(w_row["mean_wall_clock_ms"]) * prs
-        safe_compute_ms += float(w_row["mean_compute_ms"]) * prs
+            wall_ms[c] += float(r.get("mean_wall_clock_ms") or 0.0) * prs
+            compute_ms[c] += float(r.get("mean_compute_ms") or 0.0) * prs
+        w_row = get_combo_row(repo, winner) if winner else base_row
+        safe_wall_ms += float(w_row.get("mean_wall_clock_ms") or 0.0) * prs
+        safe_compute_ms += float(w_row.get("mean_compute_ms") or 0.0) * prs
 
     base_wall_h = wall_ms["baseline"] / 3_600_000.0
     safe_wall_h = safe_wall_ms / 3_600_000.0
@@ -1240,8 +1276,8 @@ def render_languages_chart(cfg: dict[str, Any], totals: dict[str, Any], by_id: d
             ts = get_combo_row(repo, "tia+shard")
             prs = int(b.get("prs_evaluated", 20))
             prs_total += prs
-            base_m += float(b["mean_wall_clock_ms"]) * prs / 60_000.0
-            cut_m += float(ts["mean_wall_clock_ms"]) * prs / 60_000.0
+            base_m += float(b.get("mean_wall_clock_ms") or 0.0) * prs / 60_000.0
+            cut_m += float(ts.get("mean_wall_clock_ms") or 0.0) * prs / 60_000.0
             red_all += float(t["avg_reduction_pct"])
             red_sel += float(t["selected_only_reduction_pct"])
             cache_hit += float(t["cache_hit_rate_pct"])
@@ -1599,9 +1635,9 @@ def main() -> None:
     parser.add_argument("--out-dir", default="assets", help="Output directory for PNGs")
     parser.add_argument(
         "--suite",
-        choices=["readme", "launch", "all"],
-        default="readme",
-        help="Chart group to render: readme (README hero), launch (social + article charts), or all",
+        choices=["static", "exec", "readme", "launch", "all"],
+        default="static",
+        help="Chart group: static (replay metrics only), exec (measured_live wall-clock only), readme, launch, or all",
     )
     args = parser.parse_args()
 
@@ -1616,12 +1652,28 @@ def main() -> None:
 
     doc = json.loads(snap_path.read_text(encoding="utf-8"))
     cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
-    by_id = {r["repo_id"]: r for r in doc["repos"]}
-    totals = compute_corpus_totals(doc)
+
+    if args.suite == "static":
+        assert_static_snapshot_is_honest(doc)
+        static_repos = [
+            r for r in doc.get("repos", []) if get_repo_provenance(r) == "static_only"
+        ]
+        if not static_repos:
+            raise SystemExit("HONESTY GUARD: snapshot contains no static_only repos for --suite static.")
+        scoped_doc = {**doc, "repos": static_repos}
+    else:
+        live_repos = assert_measured_live_snapshot(doc, args.suite)
+        scoped_doc = {**doc, "repos": live_repos}
+
+    by_id = {r["repo_id"]: r for r in scoped_doc["repos"]}
+    totals = compute_corpus_totals(scoped_doc)
     chrome = find_chrome()
 
     jobs: list[tuple[str, int, int, str]] = []
-    if args.suite in ("readme", "all"):
+    if args.suite == "static":
+        jobs.append(render_architecture_flow(cfg, totals))
+        jobs.append(render_languages_chart(cfg, totals, by_id))
+    elif args.suite in ("exec", "readme", "all"):
         jobs.append(render_readme_hero(cfg, totals, by_id))
         jobs.append(render_architecture_flow(cfg, totals))
         jobs.append(render_audit_bottleneck(cfg, totals))

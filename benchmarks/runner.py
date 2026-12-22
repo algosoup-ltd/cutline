@@ -36,7 +36,7 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CACHE_ROOT = REPO_ROOT / ".cutline-bench-cache"
 DEFAULT_RUNS_DIR = REPO_ROOT / "benchmarks" / "results" / "runs"
@@ -256,14 +256,13 @@ def run_single_repo(
     repo_id = repo_cfg["id"]
     prs = int(repo_cfg.get("prs", defaults.get("prs_per_repo", 10)))
     mode = repo_cfg.get("mode", defaults.get("mode", "replay"))
-    modules = repo_cfg.get("modules", defaults.get("modules", ["tia", "shard"]))
+    modules = repo_cfg.get("modules", defaults.get("modules", ["scope", "tia", "shard"]))
     shards = str(repo_cfg.get("shards", defaults.get("shards", "auto")))
     target_seconds = int(repo_cfg.get("target_seconds", defaults.get("target_seconds", 180)))
     boot_seconds = int(repo_cfg.get("boot_seconds", defaults.get("boot_seconds", 45)))
     boulder_ratio = float(repo_cfg.get("boulder_ratio", defaults.get("boulder_ratio", 1.25)))
     max_runs = int(repo_cfg.get("max_runs", defaults.get("max_runs", 500)))
     package = repo_cfg.get("package")
-    baseline_wall_seconds = repo_cfg.get("baseline_wall_seconds")
     timings_file = repo_cfg.get("timings_file")
 
     repo_dir = ensure_repo_checkout(repo_cfg, prs)
@@ -316,8 +315,6 @@ def run_single_repo(
     ]
     if package:
         cmd.extend(["--package", str(package)])
-    if baseline_wall_seconds is not None:
-        cmd.extend(["--baseline-wall-seconds", str(baseline_wall_seconds)])
     if timings_file:
         t_path = Path(timings_file)
         if not t_path.is_absolute():
@@ -359,11 +356,15 @@ def compute_aggregate(repo_results: list[dict[str, Any]]) -> dict[str, Any]:
     total_commands = 0
     tia_reductions: list[float] = []
     tia_selected_reductions: list[float] = []
+    scope_pkg_reductions: list[float] = []
+    scope_skippable_prs = 0
+    scope_cells = 0
+    scope_fallbacks = 0
     full_fallbacks = 0
     pkg_fallbacks = 0
     warm_analysis_ms: list[int] = []
     cache_kib_vals: list[float] = []
-    shard_skews: list[float] = []
+    live_shard_skews: list[float] = []
     boulder_splits = 0
     cache_hits = 0
     tia_cells = 0
@@ -372,9 +373,16 @@ def compute_aggregate(repo_results: list[dict[str, Any]]) -> dict[str, Any]:
     coedited_recalls: list[float] = []
     disqualified_repos: list[str] = []
     total_errors = 0
+    measured_live_repos = 0
+    static_only_repos = 0
 
     for rr in repo_results:
         rep = rr["matrix_report"]
+        prov = rep.get("timing_provenance", "static_only")
+        if prov == "measured_live":
+            measured_live_repos += 1
+        else:
+            static_only_repos += 1
         if rep.get("disqualified_combos"):
             disqualified_repos.append(rr["repo_id"])
         if rr.get("final_cache_bytes") is not None:
@@ -386,6 +394,15 @@ def compute_aggregate(repo_results: list[dict[str, Any]]) -> dict[str, Any]:
                 total_commands += len(cell.get("commands_executed", []))
                 if cell.get("error"):
                     total_errors += 1
+            if "scope" in cells:
+                sc = cells["scope"]
+                scope_cells += 1
+                if sc.get("package_reduction_pct") is not None:
+                    scope_pkg_reductions.append(sc["package_reduction_pct"])
+                if sc.get("should_run_ci") is False:
+                    scope_skippable_prs += 1
+                if sc.get("scope_mode") == "full_fallback":
+                    scope_fallbacks += 1
             if "tia" in cells:
                 c = cells["tia"]
                 tia_cells += 1
@@ -406,9 +423,14 @@ def compute_aggregate(repo_results: list[dict[str, Any]]) -> dict[str, Any]:
                         live_failing_caught += 1
                 elif rep["mode"] == "replay" and c.get("recall_pct") is not None:
                     coedited_recalls.append(c["recall_pct"])
-            shard_cell = cells.get("tia+shard") or cells.get("shard")
+            shard_cell = (
+                cells.get("scope+tia+shard")
+                or cells.get("tia+shard")
+                or cells.get("shard")
+            )
             if shard_cell:
-                shard_skews.append(shard_cell["predicted_skew_ratio"])
+                if shard_cell.get("predicted_skew_ratio") is not None:
+                    live_shard_skews.append(shard_cell["predicted_skew_ratio"])
                 boulder_splits += len(shard_cell.get("split_boulder_files", []))
 
     def avg(vals: list[float]) -> float:
@@ -416,16 +438,27 @@ def compute_aggregate(repo_results: list[dict[str, Any]]) -> dict[str, Any]:
 
     return {
         "repos_evaluated": len(repo_results),
+        "static_only_repos": static_only_repos,
+        "measured_live_repos": measured_live_repos,
         "total_prs_evaluated": total_prs,
         "total_commands_recorded": total_commands,
         "avg_tia_reduction_all_prs_pct": avg(tia_reductions),
         "avg_tia_reduction_selected_prs_pct": avg(tia_selected_reductions),
+        "avg_scope_package_reduction_pct": avg(scope_pkg_reductions) if scope_pkg_reductions else None,
+        "scope_skippable_pr_rate_pct": round((scope_skippable_prs / scope_cells) * 100.0, 1)
+        if scope_cells
+        else None,
+        "scope_fallback_rate_pct": round((scope_fallbacks / scope_cells) * 100.0, 1)
+        if scope_cells
+        else None,
         "full_fallback_rate_pct": round((full_fallbacks / tia_cells) * 100.0, 1) if tia_cells else 0.0,
         "package_fallback_rate_pct": round((pkg_fallbacks / tia_cells) * 100.0, 1) if tia_cells else 0.0,
         "cache_hit_rate_pct": round((cache_hits / tia_cells) * 100.0, 1) if tia_cells else 0.0,
         "median_warm_analysis_ms": int(statistics.median(warm_analysis_ms)) if warm_analysis_ms else 0,
         "median_cache_kib": round(statistics.median(cache_kib_vals), 1) if cache_kib_vals else 0.0,
-        "avg_shard_skew_ratio": round(sum(shard_skews) / len(shard_skews), 2) if shard_skews else 1.0,
+        "avg_live_shard_skew_ratio": round(sum(live_shard_skews) / len(live_shard_skews), 2)
+        if live_shard_skews
+        else None,
         "total_boulder_splits": boulder_splits,
         "live_failing_prs_total": live_failing_total,
         "live_failing_prs_caught": live_failing_caught,
@@ -497,12 +530,13 @@ def compute_diff_report(old_doc: dict[str, Any], new_doc: dict[str, Any]) -> dic
     metric_keys = [
         ("avg_tia_reduction_all_prs_pct", "%"),
         ("avg_tia_reduction_selected_prs_pct", "%"),
+        ("avg_scope_package_reduction_pct", "%"),
         ("full_fallback_rate_pct", "%"),
         ("package_fallback_rate_pct", "%"),
         ("cache_hit_rate_pct", "%"),
         ("median_warm_analysis_ms", "ms"),
         ("median_cache_kib", "KiB"),
-        ("avg_shard_skew_ratio", "x"),
+        ("avg_live_shard_skew_ratio", "x"),
         ("total_errors", ""),
     ]
     agg_deltas: dict[str, dict[str, Any]] = {}
@@ -563,25 +597,51 @@ def print_run_summary(doc: dict[str, Any], out_path: Path) -> None:
         f"config_hash={doc['config']['config_hash'][:12]} | "
         f"lock_hash={(doc['config']['lockfile_hash'] or 'UNLOCKED')[:12]}"
     )
-    print(
-        f"Overall: {agg['repos_evaluated']} repos, {agg['total_prs_evaluated']} PRs | "
-        f"TIA reduction={agg['avg_tia_reduction_all_prs_pct']:.1f}% (selected-only {agg['avg_tia_reduction_selected_prs_pct']:.1f}%) | "
-        f"FullFB={agg['full_fallback_rate_pct']:.1f}% PkgFB={agg['package_fallback_rate_pct']:.1f}% | "
-        f"CacheHit={agg['cache_hit_rate_pct']:.1f}% WarmMed={agg['median_warm_analysis_ms']}ms | "
-        f"Skew={agg['avg_shard_skew_ratio']:.2f}x | Errors={agg['total_errors']}"
+    pkg_skip_s = (
+        f"{agg['avg_scope_package_reduction_pct']:.1f}%"
+        if agg.get("avg_scope_package_reduction_pct") is not None
+        else "—"
     )
-    print("\n| Repo | Mode | PRs | TIA Red (All / Sel) | Full FB | Pkg FB | Cache Hit | Med Analysis | Safe Winner |")
-    print("|---|---|---:|---:|---:|---:|---:|---:|---|")
+    skew_s = (
+        f"{agg['avg_live_shard_skew_ratio']:.2f}x (live)"
+        if agg.get("avg_live_shard_skew_ratio") is not None
+        else "— (static_only)"
+    )
+    recall_s = (
+        f"{agg['coedited_recall_pct']:.1f}%"
+        if agg.get("coedited_recall_pct") is not None
+        else "n/a"
+    )
+    print(
+        f"Overall: {agg['repos_evaluated']} repos ({agg.get('static_only_repos', 0)} static, {agg.get('measured_live_repos', 0)} live exec), "
+        f"{agg['total_prs_evaluated']} PRs | "
+        f"TIA Skip={agg['avg_tia_reduction_all_prs_pct']:.1f}% (sel {agg['avg_tia_reduction_selected_prs_pct']:.1f}%) | "
+        f"Scope Pkg Skip={pkg_skip_s} | "
+        f"FullFB={agg['full_fallback_rate_pct']:.1f}% PkgFB={agg['package_fallback_rate_pct']:.1f}% | "
+        f"Recall={recall_s} | CacheHit={agg['cache_hit_rate_pct']:.1f}% WarmMed={agg['median_warm_analysis_ms']}ms | "
+        f"Skew={skew_s} | Errors={agg['total_errors']}"
+    )
+    print("\n| Repo | Provenance | PRs | TIA Skip (All / Sel) | Pkg Skip | Full FB | Pkg FB | Recall | Warm Med | Live Winner |")
+    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---|")
     for rr in doc["repos"]:
         rep = rr["matrix_report"]
+        prov = rep.get("timing_provenance", "static_only")
         tia = next((r for r in rep["summary_rows"] if r["combo"] == "tia"), None)
+        scope = next((r for r in rep["summary_rows"] if r["combo"] == "scope"), None)
+        pkg_s = (
+            f"{scope['avg_package_reduction_pct']:.1f}%"
+            if scope and scope.get("avg_package_reduction_pct") is not None
+            else "—"
+        )
         if tia:
+            rec = tia.get("failing_pr_recall_pct") if prov == "measured_live" else tia.get("coedited_recall_pct")
+            rec_s = f"{rec:.1f}%" if rec is not None else "n/a"
+            winner_s = rep.get("safe_winner") or ("—" if prov == "static_only" else "none")
             print(
-                f"| `{rr['repo_id']}` | `{rr['mode']}` | `{tia['prs_evaluated']}` | "
+                f"| `{rr['repo_id']}` | `{prov}` | `{tia['prs_evaluated']}` | "
                 f"`{tia['avg_reduction_pct']:.1f}% / {tia['selected_only_reduction_pct']:.1f}%` | "
-                f"`{tia['full_fallback_rate_pct']:.1f}%` | `{tia['package_fallback_rate_pct']:.1f}%` | "
-                f"`{tia['cache_hit_rate_pct']:.1f}%` | `{tia['median_analysis_ms']}ms` | "
-                f"`{rep.get('safe_winner') or 'none'}` |"
+                f"`{pkg_s}` | `{tia['full_fallback_rate_pct']:.1f}%` | `{tia['package_fallback_rate_pct']:.1f}%` | "
+                f"`{rec_s}` | `{tia['median_analysis_ms']}ms` | `{winner_s}` |"
             )
     print(f"\nSaved versioned JSON snapshot -> {out_path}")
 
@@ -782,6 +842,11 @@ def cmd_diff(args: argparse.Namespace) -> int:
         new_recall = new_doc["aggregate"].get("live_failing_recall_pct")
         if old_recall is not None and new_recall is not None and new_recall < old_recall:
             print(f"ERROR: live failure recall regressed {old_recall}% -> {new_recall}%", file=sys.stderr)
+            return 1
+        old_coed = old_doc["aggregate"].get("coedited_recall_pct")
+        new_coed = new_doc["aggregate"].get("coedited_recall_pct")
+        if old_coed is not None and new_coed is not None and new_coed < old_coed:
+            print(f"ERROR: co-edited recall regressed {old_coed}% -> {new_coed}%", file=sys.stderr)
             return 1
     return 0
 

@@ -2,17 +2,22 @@ pub mod pytest_command_builder;
 pub mod python_ast_extractor;
 pub mod python_import_resolver;
 pub mod python_safety_rules;
+pub mod python_scope_and_lockfile;
 pub mod python_workspace;
 
 use crate::pytest_command_builder::build_pytest_commands;
 use crate::python_ast_extractor::extract_python_fragment;
+use crate::python_scope_and_lockfile::{
+    build_python_scope_commands, diff_python_lockfile, extract_python_workspace_deps,
+};
 use crate::python_workspace::detect_python_workspaces;
 use cutline_core::adapter_contract::{
-    AdapterError, AdapterMatch, CommandBuildOptions, ExecSpec, LanguageAdapter,
+    AdapterError, AdapterMatch, CommandBuildOptions, ExecSpec, LanguageAdapter, LockfileDiffOutcome,
 };
 use cutline_core::cutline_config::CutlineConfig;
-use cutline_core::graph_ir::{FileFragment, TestUnit};
+use cutline_core::graph_ir::{FileFragment, TestUnit, WorkspacePackageDeps};
 use cutline_core::identifiers::RepoRelPath;
+use cutline_core::scope_plan::ScopeTarget;
 use std::path::Path;
 
 pub struct PythonAdapter;
@@ -66,6 +71,42 @@ impl LanguageAdapter for PythonAdapter {
             selected_tests,
             all_workspace_tests,
             options,
+            config,
+        )
+    }
+
+    fn extract_workspace_deps(
+        &self,
+        repo_root: &Path,
+        workspaces: &[AdapterMatch],
+    ) -> Result<Vec<WorkspacePackageDeps>, AdapterError> {
+        extract_python_workspace_deps(repo_root, workspaces)
+    }
+
+    fn diff_lockfile(
+        &self,
+        path: &RepoRelPath,
+        base_bytes: Option<&[u8]>,
+        head_bytes: Option<&[u8]>,
+    ) -> LockfileDiffOutcome {
+        diff_python_lockfile(path, base_bytes, head_bytes)
+    }
+
+    fn build_scope_commands(
+        &self,
+        workspace: &AdapterMatch,
+        target: ScopeTarget,
+        changed_files: &[RepoRelPath],
+        affected_files: &[RepoRelPath],
+        run_all: bool,
+        config: &CutlineConfig,
+    ) -> Result<Vec<ExecSpec>, AdapterError> {
+        build_python_scope_commands(
+            workspace,
+            target,
+            changed_files,
+            affected_files,
+            run_all,
             config,
         )
     }

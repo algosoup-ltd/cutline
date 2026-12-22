@@ -1,0 +1,54 @@
+[suite]
+name = "validation-5x10"
+description = "Cutline v0.2 validation cut: 5 OSS repos x 10 PRs (StaticOnly replay) + local cutline-self (MeasuredLive exec across 2^3=8 combos)"
+lockfile = "benchmarks/locks/validation-5x10.lock.json"
+
+[defaults]
+prs_per_repo = 10
+mode = "replay"
+modules = ["scope", "tia", "shard"]
+shards = "auto"
+target_seconds = 180
+boot_seconds = 45
+boulder_ratio = 1.25
+max_parallel_repos = 3
+max_runs = 200
+
+[[repos]]
+id = "uv"
+github = "astral-sh/uv"
+prs = 10
+mode = "replay"
+
+[[repos]]
+id = "ripgrep"
+github = "BurntSushi/ripgrep"
+prs = 10
+mode = "replay"
+
+[[repos]]
+id = "vite"
+github = "vitejs/vite"
+prs = 10
+mode = "replay"
+
+[[repos]]
+id = "argo-cd"
+github = "argoproj/argo-cd"
+prs = 10
+mode = "replay"
+
+[[repos]]
+id = "pydantic"
+github = "pydantic/pydantic"
+prs = 10
+mode = "replay"
+
+[[repos]]
+id = "cutline-self"
+local_path = "."
+prs = 3
+mode = "exec"
+modules = ["scope", "tia", "shard"]
+shards = "2"
+boot_seconds = 0

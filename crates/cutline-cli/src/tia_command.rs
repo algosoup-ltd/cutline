@@ -41,6 +41,9 @@ pub fn run_tia_command(args: &TiaArgs) -> i32 {
     let registry = AdapterRegistry::default_builtin();
     let adapters = registry.as_slice();
 
+    let env_workflow = std::env::var("GITHUB_WORKFLOW_REF").ok();
+    let workflow_file = args.workflow_file.as_deref().or(env_workflow.as_deref());
+
     let request = AnalyseRequest {
         repo_root: &repo_root,
         base_rev: &args.base,
@@ -48,6 +51,7 @@ pub fn run_tia_command(args: &TiaArgs) -> i32 {
         cache_path,
         update_cache: args.update_cache || !args.no_cache,
         package_filter: args.package.as_deref(),
+        workflow_file,
         config: &config,
         adapters: &adapters,
     };

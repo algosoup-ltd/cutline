@@ -25,7 +25,14 @@ pub enum FallbackReason {
     LockfileChanged {
         path: RepoRelPath,
     },
+    LockfileScoped {
+        path: RepoRelPath,
+        changed_deps: Vec<String>,
+    },
     WorkflowChanged {
+        path: RepoRelPath,
+    },
+    UnrelatedWorkflow {
         path: RepoRelPath,
     },
     MigrationChanged {

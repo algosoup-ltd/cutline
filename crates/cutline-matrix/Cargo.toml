@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 cutline-core = { path = "../cutline-core" }
+cutline-graph = { path = "../cutline-graph" }
+cutline-scope = { path = "../cutline-scope" }
 cutline-shard = { path = "../cutline-shard" }
 cutline-tia = { path = "../cutline-tia" }
 serde.workspace = true

@@ -17,6 +17,7 @@ cutline-adapter-rust = { path = "../adapters/cutline-adapter-rust" }
 cutline-adapter-ts = { path = "../adapters/cutline-adapter-ts" }
 cutline-core = { path = "../cutline-core" }
 cutline-matrix = { path = "../cutline-matrix" }
+cutline-scope = { path = "../cutline-scope" }
 cutline-shard = { path = "../cutline-shard" }
 cutline-tia = { path = "../cutline-tia" }
 ignore.workspace = true

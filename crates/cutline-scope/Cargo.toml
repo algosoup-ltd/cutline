@@ -1,0 +1,16 @@
+[package]
+name = "cutline-scope"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cutline-core = { path = "../cutline-core" }
+cutline-graph = { path = "../cutline-graph" }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
