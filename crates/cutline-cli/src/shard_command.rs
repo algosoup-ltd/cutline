@@ -1,16 +1,19 @@
 use crate::adapter_registry::AdapterRegistry;
 use crate::cli_router::{ShardArgs, TimingsAction, TimingsArgs, TimingsIngestArgs};
 use crate::command_executor::execute_specs;
-use cutline_core::adapter_contract::{AdapterMatch, ExecSpec, LanguageAdapter};
+use cutline_core::adapter_contract::{
+    AdapterMatch, CommandBuildOptions, ExecSpec, LanguageAdapter,
+};
 use cutline_core::cutline_config::CutlineConfig;
 use cutline_core::exit_codes::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE};
 use cutline_core::graph_ir::TestUnit;
 use cutline_core::identifiers::RepoRelPath;
-use cutline_core::selection_plan::SelectionPlan;
+use cutline_core::selection_plan::{SelectionMode, SelectionPlan};
 use cutline_core::step_summary::{render_shard_summary, write_shard_summary_if_enabled};
 use cutline_core::timing_report::{parse_ctrf_json, parse_go_test_json, parse_junit_xml};
 use cutline_shard::{
-    ShardSizing, TimingLoadOutcome, TimingStore, pack_shards, render_gha_matrix_json,
+    ShardPackOptions, ShardSizing, TimingLoadOutcome, TimingStore, pack_shards_with_options,
+    render_gha_matrix_json,
 };
 use ignore::WalkBuilder;
 use std::fs;
@@ -56,11 +59,21 @@ pub fn run_shard_command(args: &ShardArgs) -> i32 {
             }
         };
 
-    let (tests_to_pack, all_workspace_tests) = match &args.from_plan {
+    let (tests_to_pack, all_workspace_tests, passthrough_fallback_cmds) = match &args.from_plan {
         Some(plan_src) => match read_selection_plan(plan_src) {
             Ok(plan) => {
-                let selected = plan.selected_tests.clone();
-                (selected.clone(), selected)
+                // Fail-closed preservation: if TIA fell back globally without enumerating tests
+                // (e.g. shallow clone), carry its full-suite commands onto Shard 1 instead of
+                // silently exiting 0 with 0 tests!
+                if plan.mode == SelectionMode::FullFallback
+                    && plan.selected_tests.is_empty()
+                    && !plan.commands.is_empty()
+                {
+                    (Vec::new(), Vec::new(), Some(plan.commands))
+                } else {
+                    let selected = plan.selected_tests.clone();
+                    (selected.clone(), selected, None)
+                }
             }
             Err(msg) => {
                 eprintln!("error: {msg}");
@@ -69,7 +82,7 @@ pub fn run_shard_command(args: &ShardArgs) -> i32 {
         },
         None => {
             let discovered = discover_all_tests(&repo_root, &adapters, &workspaces);
-            (discovered.clone(), discovered)
+            (discovered.clone(), discovered, None)
         }
     };
 
@@ -88,21 +101,42 @@ pub fn run_shard_command(args: &ShardArgs) -> i32 {
         }
     };
 
-    let mut plan = pack_shards(&tests_to_pack, &store, sizing);
+    let pack_opts = ShardPackOptions {
+        boot_overhead_ms: args
+            .boot_seconds
+            .unwrap_or(config.shard_boot_seconds)
+            .saturating_mul(1000),
+        boulder_ratio: args.boulder_ratio.unwrap_or(config.shard_boulder_ratio),
+        min_marginal_gain_pct: args
+            .min_marginal_gain_pct
+            .unwrap_or(config.shard_min_marginal_gain_pct),
+    };
+    let mut plan = pack_shards_with_options(&tests_to_pack, &store, sizing, pack_opts);
+    if let Some(fallback_cmds) = passthrough_fallback_cmds {
+        if let Some(first_shard) = plan.shards.first_mut() {
+            first_shard.commands = fallback_cmds;
+        }
+    } else {
+        let build_opts = CommandBuildOptions::for_shard(
+            plan.split_boulder_files.clone(),
+            plan.chosen_shards > 1,
+        );
 
-    // Populate per-shard runner commands via owning adapters.
-    for shard in &mut plan.shards {
-        match build_shard_commands(
-            &adapters,
-            &workspaces,
-            &shard.tests,
-            &all_workspace_tests,
-            &config,
-        ) {
-            Ok(cmds) => shard.commands = cmds,
-            Err(msg) => {
-                eprintln!("error: {msg}");
-                return EXIT_FAILURE;
+        // Populate per-shard runner commands via owning adapters.
+        for shard in &mut plan.shards {
+            match build_shard_commands(
+                &adapters,
+                &workspaces,
+                &shard.tests,
+                &all_workspace_tests,
+                &build_opts,
+                &config,
+            ) {
+                Ok(cmds) => shard.commands = cmds,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return EXIT_FAILURE;
+                }
             }
         }
     }
@@ -388,6 +422,7 @@ fn build_shard_commands(
     workspaces: &[AdapterMatch],
     shard_tests: &[TestUnit],
     all_tests: &[TestUnit],
+    options: &CommandBuildOptions,
     config: &CutlineConfig,
 ) -> Result<Vec<ExecSpec>, String> {
     let mut commands = Vec::new();
@@ -409,7 +444,7 @@ fn build_shard_commands(
             .cloned()
             .collect();
         let specs = adapter
-            .build_run_command(ws, &ws_shard, &ws_all, false, config)
+            .build_run_command(ws, &ws_shard, &ws_all, options, config)
             .map_err(|e| format!("failed building shard command for {}: {e}", ws.package_id))?;
         commands.extend(specs);
     }

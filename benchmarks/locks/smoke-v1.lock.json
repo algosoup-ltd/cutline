@@ -1,0 +1,142 @@
+{
+  "schema_version": 1,
+  "suite_name": "smoke-v1",
+  "config_path": "benchmarks/configs/smoke.toml",
+  "config_hash": "8c523d40d5e6abb25223dac3308ca8f4a28e88d3dc01904f542e359886561bf0",
+  "locked_at_utc": "2026-12-22T11:00:34Z",
+  "repos": {
+    "argo-cd": [
+      {
+        "base": "dddb05589826a187d2469aefe23a3c611f7512de",
+        "head": "fe0ddffc0c2a5ec453137f69c8cbdd09caa96d2c",
+        "label": "fix(cli): do not require a kubeconfig for rbac can/validate with --policy-file (#17334) (#31780)"
+      },
+      {
+        "base": "fe0ddffc0c2a5ec453137f69c8cbdd09caa96d2c",
+        "head": "71418b34b7d8abc3eb12351e1f701bd91ed8b8b1",
+        "label": "docs: clarify Helm options for config management plugins (#13413) (#31857)"
+      },
+      {
+        "base": "71418b34b7d8abc3eb12351e1f701bd91ed8b8b1",
+        "head": "8fa7607600046726846e867b71dd799c10cb1177",
+        "label": "fix(health): handle Kruise AdvancedCronJob without a status (#31850) (#31874)"
+      },
+      {
+        "base": "8fa7607600046726846e867b71dd799c10cb1177",
+        "head": "2dafec84b0adab933620bacd7fcdf54946786407",
+        "label": "fix(applicationset): verify ambiguous GitLab SCM 404s (#31101) (#31392)"
+      },
+      {
+        "base": "2dafec84b0adab933620bacd7fcdf54946786407",
+        "head": "2ddd68c9065d16cebb4ba58fe93c123c283d75eb",
+        "label": "chore(renovate): exclude pnpm.lock and other lock files (#31864)"
+      },
+      {
+        "base": "2ddd68c9065d16cebb4ba58fe93c123c283d75eb",
+        "head": "56a935d0414bc3b82a4161b8b88d889a1b468a51",
+        "label": "chore(deps): bump github.com/go-openapi/loads from 0.26.1 to 0.27.0 (#31906)"
+      },
+      {
+        "base": "56a935d0414bc3b82a4161b8b88d889a1b468a51",
+        "head": "7050da266b4b4447750c90623a8608d8b6d00993",
+        "label": "chore(deps): bump github.com/Azure/kubelogin from 0.2.22 to 0.2.23 (#31905)"
+      },
+      {
+        "base": "7050da266b4b4447750c90623a8608d8b6d00993",
+        "head": "f1e80edb557cf3012cfb9c2e31cb13132b7bb8df",
+        "label": "chore(deps-dev): bump eslint-config-prettier from 10.1.8 to 10.2.0 in /ui (#31904)"
+      }
+    ],
+    "immich": [
+      {
+        "base": "7dc73d98ccb85652365785ac754814263819514b",
+        "head": "e3320e30c0b41693a2568b1f26a95be4604379e5",
+        "label": "chore(rust): update crate jxl (ec28da9 \u2192 0ee37c8) (#33942)"
+      },
+      {
+        "base": "e3320e30c0b41693a2568b1f26a95be4604379e5",
+        "head": "3ebb2dbe3eba8b1038ceef50972f74d3a6b50ad7",
+        "label": "chore(mise): update tool ruby to v4 (#33627)"
+      },
+      {
+        "base": "3ebb2dbe3eba8b1038ceef50972f74d3a6b50ad7",
+        "head": "aaa5727283bec77caf8071aee385ffe98b42b10f",
+        "label": "fix(server): store non-positive asset dimensions as null (#34343)"
+      },
+      {
+        "base": "aaa5727283bec77caf8071aee385ffe98b42b10f",
+        "head": "06d7bb8f539d3b4a005a2ea5038d47c7cccde7bd",
+        "label": "fix(web): remove accidental raw json tooltip on large file cards (#33190)"
+      },
+      {
+        "base": "06d7bb8f539d3b4a005a2ea5038d47c7cccde7bd",
+        "head": "9da137a349df0447495708be1635920b1178417f",
+        "label": "fix(web): back button looping after login (#34075)"
+      },
+      {
+        "base": "9da137a349df0447495708be1635920b1178417f",
+        "head": "9563bd14c24dbee2956df2e7dbb1fc72eea0fa7d",
+        "label": "chore(npm): update typescript-projects (#34100)"
+      },
+      {
+        "base": "9563bd14c24dbee2956df2e7dbb1fc72eea0fa7d",
+        "head": "bd7d4aa0d9d616a763e81e4ceade8dc9eeeb42db",
+        "label": "fix(native): route dng files based on loader (#34369)"
+      },
+      {
+        "base": "bd7d4aa0d9d616a763e81e4ceade8dc9eeeb42db",
+        "head": "91da5e36eb410e26ee699de945a23ff04fee8e05",
+        "label": "chore(rust): update napi (#33958)"
+      }
+    ],
+    "pydantic": [
+      {
+        "base": "11502588f3bc050cb63bc9d32f64be796b151886",
+        "head": "fa4a8139578e24376d74aa6aefad02feff14c8e2",
+        "label": "Handle `OnErrorOmit` on extra values (#14582)"
+      },
+      {
+        "base": "fa4a8139578e24376d74aa6aefad02feff14c8e2",
+        "head": "4cf5bb6cd8a423b4a63a8463e231a03a67e47e13",
+        "label": "Use `val_json_bytes` for the format of `bytes` in validation JSON schemas (#14005)"
+      },
+      {
+        "base": "4cf5bb6cd8a423b4a63a8463e231a03a67e47e13",
+        "head": "a723ef5691c481d83d4c964193a26699f51e399f",
+        "label": "Fix `model_construct()` return type and instance calls with the mypy plugin (#14584)"
+      },
+      {
+        "base": "a723ef5691c481d83d4c964193a26699f51e399f",
+        "head": "f6c9c752e228a46675882139efc57ccfa3583c62",
+        "label": "List the dependencies for the queue documentation examples (#14589)"
+      },
+      {
+        "base": "f6c9c752e228a46675882139efc57ccfa3583c62",
+        "head": "9fe63088128f3d75313d530a25f2755a6591e79f",
+        "label": "Fix order of inherited fields depending on the mypy cache in the mypy plugin (#14594)"
+      },
+      {
+        "base": "9fe63088128f3d75313d530a25f2755a6591e79f",
+        "head": "779f9c03144d2732b0d7ec792b6a6507525ae098",
+        "label": "Fix inherited frozen fields not being read-only in the mypy plugin (#14595)"
+      }
+    ],
+    "cutline-self": [
+      {
+        "base": "e82e81fff46637bc6a7f9ee3bc39086a8a7296f2",
+        "head": "72fda7d7c3ac519449a00e8bf16d0a3bc690a86c",
+        "label": "docs: record verified Phase 1 MVP benchmarks and updated roadmap issues in README"
+      },
+      {
+        "base": "72fda7d7c3ac519449a00e8bf16d0a3bc690a86c",
+        "head": "cd1465fa1030e673004070798146fb2a484a9f86",
+        "label": "feat(tia,shard): upgrade TIA Gen 1.5/2 coverage and Shard Level 2 boulder splitting"
+      },
+      {
+        "base": "cd1465fa1030e673004070798146fb2a484a9f86",
+        "head": "90ac218a4477e099d9dc9610ce11c5bb1a629ab7",
+        "label": "feat(matrix): add standalone `cutline matrix` 2^k empirical ablation engine"
+      }
+    ]
+  }
+}

@@ -37,6 +37,9 @@ pub struct LineCoverageSpan {
 /// Optional dynamic coverage map cached alongside static AST fragments (`None` in Gen 1).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoverageIndex {
+    /// Git commit SHA the coverage report was collected against (used to prevent line-shift drift).
+    #[serde(default)]
+    pub coverage_rev: Option<String>,
     pub spans_by_file: BTreeMap<RepoRelPath, Vec<LineCoverageSpan>>,
 }
 
@@ -81,22 +84,39 @@ impl SnapshotStore {
         bytes.extend_from_slice(&SNAPSHOT_SCHEMA_VERSION.to_le_bytes());
         bytes.extend_from_slice(&compressed);
 
-        let tmp_path = path.with_extension("bin.zst.tmp");
+        let parent_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let unique_name = format!(
+            ".{}.{}.{}.tmp",
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("snapshot"),
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let tmp_path = parent_dir.join(unique_name);
         let mut file =
             fs::File::create(&tmp_path).map_err(|source| SnapshotStoreError::WriteFailed {
                 path: tmp_path.display().to_string(),
                 source,
             })?;
-        file.write_all(&bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|source| SnapshotStoreError::WriteFailed {
+        if let Err(source) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(SnapshotStoreError::WriteFailed {
                 path: tmp_path.display().to_string(),
                 source,
-            })?;
-        fs::rename(&tmp_path, path).map_err(|source| SnapshotStoreError::WriteFailed {
-            path: path.display().to_string(),
-            source,
-        })?;
+            });
+        }
+        drop(file);
+        if let Err(source) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(SnapshotStoreError::WriteFailed {
+                path: path.display().to_string(),
+                source,
+            });
+        }
         Ok(bytes.len())
     }
 

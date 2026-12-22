@@ -1,0 +1,40 @@
+# Template for scaling Cutline benchmarks to 50 repositories x 20 PRs (1,000 real PRs).
+# Copy to `benchmarks/configs/scale-50x20.toml`, add up to 50 [[repos]] entries, then run:
+#   just benchmark-lock benchmarks/configs/scale-50x20.toml
+#   just benchmark benchmarks/configs/scale-50x20.toml
+
+[suite]
+name = "scale-50x20-v1"
+description = "50-repository x 20-PR polyglot benchmark across Rust, Python, TypeScript/JS, and Go"
+lockfile = "benchmarks/locks/scale-50x20-v1.lock.json"
+
+[defaults]
+prs_per_repo = 20
+mode = "replay"
+modules = ["tia", "shard"]
+shards = "auto"
+target_seconds = 180
+boot_seconds = 45
+boulder_ratio = 1.25
+max_parallel_repos = 4
+max_runs = 200
+
+[[repos]]
+id = "lancedb"
+github = "lancedb/lancedb"
+prs = 20
+
+[[repos]]
+id = "argo-cd"
+github = "argoproj/argo-cd"
+prs = 20
+
+[[repos]]
+id = "immich"
+github = "immich-app/immich"
+prs = 20
+
+[[repos]]
+id = "pydantic"
+github = "pydantic/pydantic"
+prs = 20

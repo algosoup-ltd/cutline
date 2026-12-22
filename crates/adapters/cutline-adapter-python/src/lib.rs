@@ -7,7 +7,9 @@ pub mod python_workspace;
 use crate::pytest_command_builder::build_pytest_commands;
 use crate::python_ast_extractor::extract_python_fragment;
 use crate::python_workspace::detect_python_workspaces;
-use cutline_core::adapter_contract::{AdapterError, AdapterMatch, ExecSpec, LanguageAdapter};
+use cutline_core::adapter_contract::{
+    AdapterError, AdapterMatch, CommandBuildOptions, ExecSpec, LanguageAdapter,
+};
 use cutline_core::cutline_config::CutlineConfig;
 use cutline_core::graph_ir::{FileFragment, TestUnit};
 use cutline_core::identifiers::RepoRelPath;
@@ -56,14 +58,14 @@ impl LanguageAdapter for PythonAdapter {
         workspace: &AdapterMatch,
         selected_tests: &[TestUnit],
         all_workspace_tests: &[TestUnit],
-        run_all: bool,
+        options: &CommandBuildOptions,
         config: &CutlineConfig,
     ) -> Result<Vec<ExecSpec>, AdapterError> {
         build_pytest_commands(
             workspace,
             selected_tests,
             all_workspace_tests,
-            run_all,
+            options,
             config,
         )
     }

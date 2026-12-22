@@ -3,7 +3,7 @@ use cutline_core::identifiers::RepoRelPath;
 use cutline_core::selection_plan::FallbackReason;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
-/// Evaluates global fail-closed rules and explicitly ignored non-code root paths.
+/// Evaluates global fail-closed rules, lockfile triggers, and non-runtime docs/meta paths.
 pub struct FailClosedGuard {
     custom_global: GlobSet,
     custom_ignore: GlobSet,
@@ -17,28 +17,74 @@ impl FailClosedGuard {
         }
     }
 
-    /// Returns true if a path is explicitly ignored via `cutline.toml` or is a root-only
-    /// human documentation / repo meta file that cannot alter runtime test behaviour.
+    /// Returns true if a path is explicitly ignored via `cutline.toml` or is a non-runtime
+    /// documentation/media/community-meta file that cannot alter test behaviour.
+    ///
+    /// INVARIANT: Any file under a test/fixture/snapshot/golden directory returns `false`
+    /// so text/markdown/image test fixtures are never silently skipped.
     pub fn is_non_runtime_doc(&self, path: &RepoRelPath) -> bool {
         let s = path.as_str();
         if self.custom_ignore.is_match(s) {
             return true;
         }
-        matches!(
+        if matches!(
             s,
             "README.md"
                 | "LICENSE"
                 | "LICENSE.md"
+                | "LICENSE.txt"
                 | "CHANGELOG.md"
                 | "CONTRIBUTING.md"
                 | "CODE_OF_CONDUCT.md"
+                | "SECURITY.md"
                 | ".gitignore"
                 | ".gitattributes"
                 | ".editorconfig"
-        ) || s.starts_with("docs/") && s.ends_with(".md")
+                | ".github/CODEOWNERS"
+                | ".github/FUNDING.yml"
+                | ".github/dependabot.yml"
+                | ".github/dependabot.yaml"
+        ) || s.starts_with(".github/ISSUE_TEMPLATE/")
+            || s.starts_with(".github/PULL_REQUEST_TEMPLATE")
+            || s.starts_with(".cutline/")
+        {
+            return true;
+        }
+
+        let lower = s.to_ascii_lowercase();
+        let is_test_asset = lower.contains("test")
+            || lower.contains("fixture")
+            || lower.contains("snapshot")
+            || lower.contains("golden")
+            || lower.contains("__mocks__");
+        if is_test_asset {
+            return false;
+        }
+
+        let ext = path.extension().unwrap_or("");
+        matches!(
+            ext,
+            "md" | "mdx" | "rst" | "txt" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "ico" | "pdf"
+        )
     }
 
-    /// Checks whether editing `path` forces a full-suite fail-closed fallback.
+    /// Returns true when `path` is a recognised package-manager lockfile.
+    /// Callers scope lockfiles under a subdirectory workspace to that workspace, while repo-root
+    /// lockfiles fail closed globally.
+    pub fn is_lockfile(&self, path: &RepoRelPath) -> bool {
+        matches!(
+            path.file_name().unwrap_or(""),
+            "Cargo.lock"
+                | "pnpm-lock.yaml"
+                | "package-lock.json"
+                | "yarn.lock"
+                | "poetry.lock"
+                | "uv.lock"
+                | "go.sum"
+        )
+    }
+
+    /// Checks whether editing `path` forces an unconditional repo-wide fail-closed fallback.
     pub fn check_global_trigger(&self, path: &RepoRelPath) -> Option<FallbackReason> {
         let s = path.as_str();
         let file_name = path.file_name().unwrap_or("");
@@ -51,16 +97,9 @@ impl FailClosedGuard {
             return Some(FallbackReason::WorkflowChanged { path: path.clone() });
         }
 
-        if matches!(
-            file_name,
-            "Cargo.lock"
-                | "pnpm-lock.yaml"
-                | "package-lock.json"
-                | "yarn.lock"
-                | "poetry.lock"
-                | "uv.lock"
-                | "go.sum"
-        ) {
+        // Repo-root lockfiles affect the whole workspace graph; nested workspace lockfiles are
+        // scoped to their enclosing workspace by the caller.
+        if self.is_lockfile(path) && !s.contains('/') {
             return Some(FallbackReason::LockfileChanged { path: path.clone() });
         }
 
@@ -91,12 +130,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catches_lockfiles_workflows_and_migrations() {
+    fn catches_global_triggers_and_scopes_nested_lockfiles() {
         let guard = FailClosedGuard::from_config(&CutlineConfig::default());
         assert!(matches!(
             guard.check_global_trigger(&RepoRelPath::parse("Cargo.lock").unwrap()),
             Some(FallbackReason::LockfileChanged { .. })
         ));
+        // Nested workspace lockfile is recognised as a lockfile but handled at workspace scope.
+        let nested_lock = RepoRelPath::parse("web/pnpm-lock.yaml").unwrap();
+        assert!(guard.is_lockfile(&nested_lock));
+        assert!(guard.check_global_trigger(&nested_lock).is_none());
+
         assert!(matches!(
             guard.check_global_trigger(&RepoRelPath::parse(".github/workflows/ci.yml").unwrap()),
             Some(FallbackReason::WorkflowChanged { .. })
@@ -108,8 +152,16 @@ mod tests {
             Some(FallbackReason::MigrationChanged { .. })
         ));
         assert!(guard.is_non_runtime_doc(&RepoRelPath::parse("README.md").unwrap()));
+        assert!(guard.is_non_runtime_doc(&RepoRelPath::parse("web/README.md").unwrap()));
+        assert!(
+            guard.is_non_runtime_doc(&RepoRelPath::parse(".github/ISSUE_TEMPLATE/bug.md").unwrap())
+        );
         assert!(
             !guard.is_non_runtime_doc(&RepoRelPath::parse("server/test/fixture.json").unwrap())
+        );
+        assert!(
+            !guard
+                .is_non_runtime_doc(&RepoRelPath::parse("server/tests/readme_fixture.md").unwrap())
         );
     }
 }

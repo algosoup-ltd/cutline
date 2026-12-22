@@ -1,14 +1,15 @@
-use cutline_core::adapter_contract::{AdapterError, AdapterMatch, ExecSpec};
+use cutline_core::adapter_contract::{AdapterError, AdapterMatch, CommandBuildOptions, ExecSpec};
 use cutline_core::cutline_config::CutlineConfig;
 use cutline_core::graph_ir::TestUnit;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Builds `pytest` execution commands with per-file coalescing and `ARG_MAX` protection.
+/// Builds `pytest` execution commands with per-file coalescing, `ARG_MAX` protection, and
+/// exact nodeid preservation for split boulder files (`options.no_coalesce_files`).
 pub fn build_pytest_commands(
     workspace: &AdapterMatch,
     selected_tests: &[TestUnit],
     all_workspace_tests: &[TestUnit],
-    run_all: bool,
+    options: &CommandBuildOptions,
     config: &CutlineConfig,
 ) -> Result<Vec<ExecSpec>, AdapterError> {
     let runner_bin = workspace
@@ -17,13 +18,13 @@ pub fn build_pytest_commands(
         .map(String::as_str)
         .unwrap_or("pytest");
 
-    let (program, mut base_args) = if runner_bin == "uv" {
+    let (program, base_args) = if runner_bin == "uv" {
         ("uv".to_owned(), vec!["run".to_owned(), "pytest".to_owned()])
     } else {
         (runner_bin.to_owned(), Vec::new())
     };
 
-    if run_all {
+    if options.run_all {
         return Ok(vec![ExecSpec {
             adapter_id: "python".to_owned(),
             package_id: workspace.package_id.clone(),
@@ -62,10 +63,19 @@ pub fn build_pytest_commands(
     let mut node_args: Vec<String> = Vec::new();
     let mut file_args: BTreeSet<String> = BTreeSet::new();
     let mut coalesced_any = false;
+    let mut has_no_coalesce = false;
 
     for (file_str, tests) in &selected_per_file {
         let rel_file = file_str.strip_prefix(&ws_prefix).unwrap_or(file_str);
         file_args.insert(rel_file.to_owned());
+
+        let is_locked_exact = options.disable_coalescing
+            || tests
+                .first()
+                .is_some_and(|t| options.no_coalesce_files.contains(&t.file));
+        if is_locked_exact {
+            has_no_coalesce = true;
+        }
 
         let total = total_per_file.get(file_str).copied().unwrap_or(tests.len());
         let ratio = if total == 0 {
@@ -75,9 +85,10 @@ pub fn build_pytest_commands(
         };
         let has_file_fallback = tests.iter().any(|t| t.symbol_name.is_none());
 
-        if has_file_fallback
-            || ratio >= config.coalesce_file_ratio
-            || tests.len() > config.coalesce_max_names
+        if !is_locked_exact
+            && (has_file_fallback
+                || ratio >= config.coalesce_file_ratio
+                || tests.len() > config.coalesce_max_names)
         {
             coalesced_any = true;
             node_args.push(rel_file.to_owned());
@@ -92,32 +103,79 @@ pub fn build_pytest_commands(
         }
     }
 
-    // Check ARG_MAX budget; fall back to file-level args, or full suite if even files overflow.
     let node_arg_bytes: usize = node_args.iter().map(|s| s.len() + 1).sum();
     if node_arg_bytes <= config.max_cli_arg_bytes {
-        base_args.extend(node_args);
+        let mut args = base_args;
+        args.extend(node_args);
         return Ok(vec![ExecSpec {
             adapter_id: "python".to_owned(),
             package_id: workspace.package_id.clone(),
             working_dir: workspace.workspace_root.clone(),
             program,
-            args: base_args,
+            args,
             env: BTreeMap::new(),
             selected_test_count: selected_tests.len(),
             coalesced_to_files: coalesced_any,
         }]);
     }
 
+    // If boulder-split files are present, chunk exact nodeids into multiple commands rather than
+    // collapsing back to whole files (which would duplicate work across shards).
+    if has_no_coalesce {
+        let mut specs = Vec::new();
+        let mut current = Vec::new();
+        let mut bytes = 0usize;
+        for arg in node_args {
+            let add = arg.len() + 1;
+            if !current.is_empty() && bytes + add > config.max_cli_arg_bytes {
+                let mut args = base_args.clone();
+                let count = current.len();
+                args.extend(current);
+                specs.push(ExecSpec {
+                    adapter_id: "python".to_owned(),
+                    package_id: workspace.package_id.clone(),
+                    working_dir: workspace.workspace_root.clone(),
+                    program: program.clone(),
+                    args,
+                    env: BTreeMap::new(),
+                    selected_test_count: count,
+                    coalesced_to_files: false,
+                });
+                current = Vec::new();
+                bytes = 0;
+            }
+            bytes += add;
+            current.push(arg);
+        }
+        if !current.is_empty() {
+            let mut args = base_args;
+            let count = current.len();
+            args.extend(current);
+            specs.push(ExecSpec {
+                adapter_id: "python".to_owned(),
+                package_id: workspace.package_id.clone(),
+                working_dir: workspace.workspace_root.clone(),
+                program,
+                args,
+                env: BTreeMap::new(),
+                selected_test_count: count,
+                coalesced_to_files: false,
+            });
+        }
+        return Ok(specs);
+    }
+
     let file_arg_bytes: usize = file_args.iter().map(|s| s.len() + 1).sum();
+    let mut args = base_args;
     if file_arg_bytes <= config.max_cli_arg_bytes {
-        base_args.extend(file_args);
+        args.extend(file_args);
     }
     Ok(vec![ExecSpec {
         adapter_id: "python".to_owned(),
         package_id: workspace.package_id.clone(),
         working_dir: workspace.workspace_root.clone(),
         program,
-        args: base_args,
+        args,
         env: BTreeMap::new(),
         selected_test_count: selected_tests.len(),
         coalesced_to_files: true,

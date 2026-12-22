@@ -1,15 +1,16 @@
-use cutline_core::adapter_contract::{AdapterError, AdapterMatch, ExecSpec};
+use cutline_core::adapter_contract::{AdapterError, AdapterMatch, CommandBuildOptions, ExecSpec};
 use cutline_core::cutline_config::CutlineConfig;
 use cutline_core::graph_ir::TestUnit;
 use cutline_core::identifiers::RepoRelPath;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Builds `cargo test` commands for a Rust crate with automatic coalescing to protect `ARG_MAX`.
+/// Builds `cargo test` commands for a Rust crate with automatic coalescing and exact per-test
+/// chunking whenever `options.no_coalesce_files` contains any split boulder file.
 pub fn build_cargo_test_commands(
     workspace: &AdapterMatch,
     selected_tests: &[TestUnit],
     all_workspace_tests: &[TestUnit],
-    run_all: bool,
+    options: &CommandBuildOptions,
     config: &CutlineConfig,
 ) -> Result<Vec<ExecSpec>, AdapterError> {
     let crate_name = workspace
@@ -23,7 +24,7 @@ pub fn build_cargo_test_commands(
         .and_then(|s| RepoRelPath::parse(s).ok())
         .unwrap_or_else(RepoRelPath::repo_root_marker);
 
-    if run_all {
+    if options.run_all {
         return Ok(vec![ExecSpec {
             adapter_id: "rust".to_owned(),
             package_id: workspace.package_id.clone(),
@@ -47,6 +48,11 @@ pub fn build_cargo_test_commands(
         .into_iter()
         .collect();
 
+    let is_locked_exact = options.disable_coalescing
+        || selected_tests
+            .iter()
+            .any(|t| options.no_coalesce_files.contains(&t.file));
+
     let ratio = if all_workspace_tests.is_empty() {
         1.0
     } else {
@@ -54,9 +60,10 @@ pub fn build_cargo_test_commands(
     };
     let approx_arg_bytes: usize = filters.iter().map(|f| f.len() + 1).sum();
 
-    let should_coalesce = filters.len() > config.coalesce_max_names
-        || approx_arg_bytes >= config.max_cli_arg_bytes
-        || (all_workspace_tests.len() >= 4 && ratio >= config.coalesce_file_ratio);
+    let should_coalesce = !is_locked_exact
+        && (filters.len() > config.coalesce_max_names
+            || approx_arg_bytes >= config.max_cli_arg_bytes
+            || (all_workspace_tests.len() >= 4 && ratio >= config.coalesce_file_ratio));
 
     if should_coalesce {
         return Ok(vec![ExecSpec {
@@ -71,22 +78,58 @@ pub fn build_cargo_test_commands(
         }]);
     }
 
-    let mut args = vec![
-        "test".to_owned(),
-        "-p".to_owned(),
-        crate_name,
-        "--".to_owned(),
-    ];
-    args.extend(filters);
+    // Chunk filters under `max_cli_arg_bytes` so exact boulder splits never overflow ARG_MAX.
+    let mut specs = Vec::new();
+    let mut current = Vec::new();
+    let mut bytes = 0usize;
+    let budget = config.max_cli_arg_bytes.saturating_sub(64).max(256);
+    for filter in filters {
+        let add = filter.len() + 1;
+        if !current.is_empty() && bytes + add > budget {
+            let count = current.len();
+            let mut args = vec![
+                "test".to_owned(),
+                "-p".to_owned(),
+                crate_name.clone(),
+                "--".to_owned(),
+            ];
+            args.extend(current);
+            specs.push(ExecSpec {
+                adapter_id: "rust".to_owned(),
+                package_id: workspace.package_id.clone(),
+                working_dir: working_dir.clone(),
+                program: "cargo".to_owned(),
+                args,
+                env: BTreeMap::new(),
+                selected_test_count: count,
+                coalesced_to_files: false,
+            });
+            current = Vec::new();
+            bytes = 0;
+        }
+        bytes += add;
+        current.push(filter);
+    }
+    if !current.is_empty() {
+        let count = current.len();
+        let mut args = vec![
+            "test".to_owned(),
+            "-p".to_owned(),
+            crate_name,
+            "--".to_owned(),
+        ];
+        args.extend(current);
+        specs.push(ExecSpec {
+            adapter_id: "rust".to_owned(),
+            package_id: workspace.package_id.clone(),
+            working_dir,
+            program: "cargo".to_owned(),
+            args,
+            env: BTreeMap::new(),
+            selected_test_count: count,
+            coalesced_to_files: false,
+        });
+    }
 
-    Ok(vec![ExecSpec {
-        adapter_id: "rust".to_owned(),
-        package_id: workspace.package_id.clone(),
-        working_dir,
-        program: "cargo".to_owned(),
-        args,
-        env: BTreeMap::new(),
-        selected_test_count: selected_tests.len(),
-        coalesced_to_files: false,
-    }])
+    Ok(specs)
 }

@@ -1,7 +1,9 @@
 pub mod fallback_classifier;
 
 use crate::fallback_classifier::classify_unadapted_file;
-use cutline_core::adapter_contract::{AdapterError, AdapterMatch, ExecSpec, LanguageAdapter};
+use cutline_core::adapter_contract::{
+    AdapterError, AdapterMatch, CommandBuildOptions, ExecSpec, LanguageAdapter,
+};
 use cutline_core::cutline_config::CutlineConfig;
 use cutline_core::graph_ir::{FileFragment, TestUnit};
 use cutline_core::identifiers::{ContentHash, PackageId, RepoRelPath};
@@ -60,7 +62,7 @@ impl LanguageAdapter for GenericFallbackAdapter {
         _workspace: &AdapterMatch,
         _selected_tests: &[TestUnit],
         _all_workspace_tests: &[TestUnit],
-        _run_all: bool,
+        _options: &CommandBuildOptions,
         _config: &CutlineConfig,
     ) -> Result<Vec<ExecSpec>, AdapterError> {
         Ok(Vec::new())

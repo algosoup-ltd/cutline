@@ -17,7 +17,11 @@ pub enum CutlineCommand {
     Shard(ShardArgs),
     /// Ingest JUnit XML, CTRF JSON, or `go test -json` reports into `.cutline/timings.bin.zst`.
     Timings(TimingsArgs),
-    /// Emit JSON schemas for Cutline's public contracts (`selection-plan`, `shard-plan`, `config`).
+    /// Ingest dynamic per-test coverage reports into `.cutline/graph.bin.zst` (Gen 2 hybrid TIA).
+    Coverage(CoverageArgs),
+    /// Run `2^k` empirical ablations (`baseline`, `tia`, `shard`, `tia+shard`) on real PRs.
+    Matrix(MatrixArgs),
+    /// Emit JSON schemas for Cutline's public contracts (`selection-plan`, `shard-plan`, `matrix-report`, `config`).
     Schema(SchemaArgs),
 }
 
@@ -99,6 +103,18 @@ pub struct ShardArgs {
     #[arg(long, default_value_t = 8)]
     pub max_shards: usize,
 
+    /// Fixed runner boot/setup overhead in seconds for boot-aware `--shards auto` (defaults to cutline.toml / 45s).
+    #[arg(long)]
+    pub boot_seconds: Option<u64>,
+
+    /// Boulder-splitting threshold multiplier (`file_duration > ratio * budget` splits file to per-test units).
+    #[arg(long)]
+    pub boulder_ratio: Option<f64>,
+
+    /// Minimum marginal wall-clock gain (%) required to add another shard under `--shards auto`.
+    #[arg(long)]
+    pub min_marginal_gain_pct: Option<f64>,
+
     /// 1-based shard index to execute or inspect (`1..=N`).
     #[arg(long)]
     pub index: Option<usize>,
@@ -160,8 +176,146 @@ pub struct TimingsIngestArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct CoverageArgs {
+    #[command(subcommand)]
+    pub action: CoverageAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CoverageAction {
+    /// Merge per-test coverage reports into `.cutline/graph.bin.zst` for Gen 2 hybrid TIA.
+    Ingest(CoverageIngestArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct CoverageIngestArgs {
+    /// Path to target repository (default: current directory).
+    #[arg(long, default_value = ".")]
+    pub repo: PathBuf,
+
+    /// Path to binary graph cache snapshot (default: `<repo>/.cutline/graph.bin.zst`).
+    #[arg(long)]
+    pub cache: Option<PathBuf>,
+
+    /// `coverage json --show-contexts` report file path(s) (Python pytest-cov).
+    #[arg(long)]
+    pub coverage_py_json: Vec<PathBuf>,
+
+    /// LCOV `.info` report file path(s) (with `TN:` test names or `--test-key`).
+    #[arg(long)]
+    pub lcov: Vec<PathBuf>,
+
+    /// Per-test Vitest/Istanbul JSON report file path(s).
+    #[arg(long)]
+    pub istanbul_json: Vec<PathBuf>,
+
+    /// `go test -coverprofile` file path(s) (requires `--test-key`).
+    #[arg(long)]
+    pub go_cover: Vec<PathBuf>,
+
+    /// Default test key for single-test `--lcov` or `--go-cover` profiles.
+    #[arg(long)]
+    pub test_key: Option<String>,
+
+    /// Go module path prefix to strip from `--go-cover` file paths (e.g. `example.com/demo`).
+    #[arg(long)]
+    pub go_module: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct MatrixArgs {
+    /// Path to target git repository (default: current directory).
+    #[arg(long, default_value = ".")]
+    pub repo: PathBuf,
+
+    /// Optional human-readable repository identifier recorded in the MatrixReport.
+    #[arg(long)]
+    pub repo_id: Option<String>,
+
+    /// Explicit PR commit range `<base>..<head>` (repeatable).
+    #[arg(long)]
+    pub pr: Vec<String>,
+
+    /// Path to JSON array of `{ "base": "...", "head": "...", "label": "..." }` commit specs.
+    #[arg(long)]
+    pub commits_file: Option<PathBuf>,
+
+    /// Automatically pick the latest `N` non-merge commits when `--pr` and `--commits-file` are omitted.
+    #[arg(long)]
+    pub latest: Option<usize>,
+
+    /// Comma-separated standalone modules to ablate via `2^k` power set (default: `tia,shard`).
+    #[arg(long, default_value = "tia,shard")]
+    pub modules: String,
+
+    /// Execution mode: `replay` (fast corpus evaluation) or `exec` (live isolated worktree execution).
+    #[arg(long, default_value = "replay")]
+    pub mode: String,
+
+    /// Restrict analysis/execution to a matching package or workspace prefix.
+    #[arg(long)]
+    pub package: Option<String>,
+
+    /// Fixed shard count (e.g. `4`) or `auto` for boot-aware dynamic scaling.
+    #[arg(long, default_value = "auto")]
+    pub shards: String,
+
+    /// Target wall-clock seconds per shard when `--shards auto` is active.
+    #[arg(long, default_value_t = 180)]
+    pub target_seconds: u64,
+
+    /// Minimum shard count when `--shards auto` is active.
+    #[arg(long, default_value_t = 1)]
+    pub min_shards: usize,
+
+    /// Maximum shard count when `--shards auto` is active.
+    #[arg(long, default_value_t = 8)]
+    pub max_shards: usize,
+
+    /// Fixed runner boot overhead in seconds for boot-aware `--shards auto` & Amdahl projection.
+    #[arg(long)]
+    pub boot_seconds: Option<u64>,
+
+    /// Boulder-splitting threshold multiplier (`file_duration > ratio * budget`).
+    #[arg(long)]
+    pub boulder_ratio: Option<f64>,
+
+    /// Optional baseline GHA wall-clock duration in seconds for Amdahl projection in `replay` mode.
+    #[arg(long)]
+    pub baseline_wall_seconds: Option<f64>,
+
+    /// Path to graph snapshot cache (default: `<repo>/.cutline/graph.bin.zst`).
+    #[arg(long)]
+    pub cache: Option<PathBuf>,
+
+    /// Disable graph caching across PRs.
+    #[arg(long)]
+    pub no_cache: bool,
+
+    /// Path to compressed timing store (default: `<repo>/.cutline/timings.bin.zst`).
+    #[arg(long)]
+    pub timings: Option<PathBuf>,
+
+    /// Maximum allowed `PRs x combos` cell runs before aborting (budget guard).
+    #[arg(long, default_value_t = 200)]
+    pub max_runs: usize,
+
+    /// Optional file path to save the `MatrixReport` JSON.
+    #[arg(long)]
+    pub output: Option<PathBuf>,
+
+    /// Emit `MatrixReport` JSON to stdout instead of Markdown table.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Append Markdown comparison table to `$GITHUB_STEP_SUMMARY` when set.
+    #[arg(long)]
+    pub summary: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct SchemaArgs {
-    /// Target schema to emit (`selection-plan`, `shard-plan`, or `config`).
+    /// Target schema to emit (`selection-plan`, `shard-plan`, `matrix-report`, or `config`).
     #[arg(long, default_value = "selection-plan")]
     pub target: String,
 }

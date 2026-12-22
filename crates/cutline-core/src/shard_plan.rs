@@ -1,9 +1,10 @@
 use crate::adapter_contract::ExecSpec;
 use crate::graph_ir::TestUnit;
+use crate::identifiers::RepoRelPath;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-pub const SHARD_PLAN_SCHEMA_VERSION: u32 = 1;
+pub const SHARD_PLAN_SCHEMA_VERSION: u32 = 2;
 
 /// One runner shard's assigned test subset and estimated duration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -26,6 +27,10 @@ pub struct ShardSkewMetrics {
     pub skew_ratio: f64,
     pub naive_max_shard_ms: u64,
     pub estimated_wall_clock_saved_ms: u64,
+    #[serde(default)]
+    pub boot_overhead_ms: u64,
+    #[serde(default)]
+    pub predicted_wall_clock_ms: u64,
 }
 
 /// Self-contained JSON plan emitted by standalone `cutline shard` (with or without `cutline tia`).
@@ -36,7 +41,13 @@ pub struct ShardPlan {
     pub chosen_shards: usize,
     pub total_tests: usize,
     pub timing_hits: usize,
+    #[serde(default)]
+    pub timing_exact_hits: usize,
+    #[serde(default)]
+    pub timing_interpolated_hits: usize,
     pub timing_misses: usize,
+    #[serde(default)]
+    pub split_boulder_files: Vec<RepoRelPath>,
     pub metrics: ShardSkewMetrics,
     pub shards: Vec<ShardAssignment>,
 }

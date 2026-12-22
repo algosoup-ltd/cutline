@@ -1,5 +1,7 @@
 /target
 /.cutline
+/.cutline-bench-cache
 /benchmarks/worktrees
+/benchmarks/results/runs
 .DS_Store
 *.swp

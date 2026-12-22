@@ -40,6 +40,9 @@ pub enum FallbackReason {
     UnadaptedLanguage {
         path: RepoRelPath,
     },
+    UnadaptedDirectory {
+        path: RepoRelPath,
+    },
     ParseDegraded {
         path: RepoRelPath,
     },
@@ -81,6 +84,12 @@ pub struct SelectionPlan {
     pub skipped_tests: usize,
     pub reduction_pct: f64,
     pub analysis_ms: u64,
+    #[serde(default)]
+    pub cache_hit: bool,
+    #[serde(default)]
+    pub cache_delta_files: usize,
+    #[serde(default)]
+    pub coverage_hits: usize,
     pub traces: Vec<BlastTrace>,
     pub commands: Vec<ExecSpec>,
 }

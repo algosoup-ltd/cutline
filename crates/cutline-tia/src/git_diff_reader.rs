@@ -1,4 +1,6 @@
+use cutline_core::coverage_report::LineRange;
 use cutline_core::identifiers::RepoRelPath;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 use thiserror::Error;
@@ -78,6 +80,30 @@ impl GitDiffReader {
         let range = format!("{base}..{head}");
         let raw = run_git(repo_root, &["diff", "--name-status", "-z", &range])?;
         parse_name_status_nul(&raw)
+    }
+
+    /// Extracts exact 1-based base-side (`-old`) modified line ranges per file between `base`
+    /// and `head` using zero-context unified diff headers (`git diff -U0 --no-color`).
+    /// Using base-side coordinates aligns directly with coverage collected at `base` even when
+    /// earlier lines were inserted or deleted in `head`.
+    pub fn diff_changed_lines(
+        repo_root: &Path,
+        base: &str,
+        head: &str,
+    ) -> Result<BTreeMap<RepoRelPath, Vec<LineRange>>, GitError> {
+        let range = format!("{base}..{head}");
+        let raw = run_git(
+            repo_root,
+            &[
+                "diff",
+                "-U0",
+                "--no-color",
+                "--no-ext-diff",
+                "--diff-filter=MR",
+                &range,
+            ],
+        )?;
+        Ok(parse_unified_diff_hunks(&String::from_utf8_lossy(&raw)))
     }
 
     /// Reads raw file bytes at `rev:path` without touching the working tree.
@@ -208,6 +234,60 @@ fn parse_name_status_nul(raw: &[u8]) -> Result<Vec<ChangedFile>, GitError> {
     Ok(result)
 }
 
+fn parse_unified_diff_hunks(diff_text: &str) -> BTreeMap<RepoRelPath, Vec<LineRange>> {
+    let mut out: BTreeMap<RepoRelPath, Vec<LineRange>> = BTreeMap::new();
+    let mut current_file: Option<RepoRelPath> = None;
+
+    for line in diff_text.lines() {
+        if let Some(rest) = line.strip_prefix("+++ b/") {
+            let trimmed = rest.trim().trim_matches('"');
+            current_file = RepoRelPath::parse(trimmed).ok();
+            continue;
+        }
+        if line.starts_with("+++ /dev/null") {
+            current_file = None;
+            continue;
+        }
+        if let Some(after_at) = line.strip_prefix("@@ ")
+            && let Some(header) = after_at.split(" @@").next()
+            && let Some(file) = current_file.as_ref()
+            && let Some(range) = parse_hunk_old_range(header)
+        {
+            out.entry(file.clone()).or_default().push(range);
+        }
+    }
+
+    out
+}
+
+fn parse_hunk_old_range(header: &str) -> Option<LineRange> {
+    // Header shape: `-old_start[,old_count] +new_start[,new_count]`
+    // Parse the `-old` side so line coordinates match coverage captured on the base commit
+    // even when unrelated lines were inserted earlier in the file.
+    let minus_part = header.split_whitespace().find(|tok| tok.starts_with('-'))?;
+    let spec = minus_part.trim_start_matches('-');
+    let (start_s, count_s) = match spec.split_once(',') {
+        Some((s, c)) => (s, Some(c)),
+        None => (spec, None),
+    };
+    let start: u32 = start_s.parse().ok()?;
+    let count: u32 = match count_s {
+        Some(c) => c.parse().ok()?,
+        None => 1,
+    };
+    if count == 0 {
+        // Pure insertion after base line `start`: widen to `[start, start+1]` so surrounding
+        // covered blocks match without missing dynamically executed code.
+        let lo = start.max(1);
+        let hi = start.saturating_add(1).max(1);
+        Some(LineRange::new(lo, hi))
+    } else {
+        let lo = start.max(1);
+        let hi = lo.saturating_add(count.saturating_sub(1));
+        Some(LineRange::new(lo, hi))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,5 +304,25 @@ mod tests {
             matches!(files[1].kind, ChangeKind::Renamed { ref from } if from.as_str() == "src/old.ts")
         );
         assert_eq!(files[2].kind, ChangeKind::Deleted);
+    }
+
+    #[test]
+    fn parses_unified_diff_line_hunks_using_base_coordinates() {
+        let diff = "\
+diff --git a/src/routes.py b/src/routes.py
+--- a/src/routes.py
++++ b/src/routes.py
+@@ -10,0 +11,3 @@ def create():
++    x = 1
++    y = 2
++    return x + y
+@@ -40,2 +43,0 @@ def delete():
+";
+        let hunks = parse_unified_diff_hunks(diff);
+        let ranges = &hunks[&RepoRelPath::parse("src/routes.py").unwrap()];
+        assert_eq!(ranges.len(), 2);
+        // Insertion after base line 10 widens to 10..=11; deletion of base lines 40..=41 stays 40..=41!
+        assert_eq!(ranges[0], LineRange::new(10, 11));
+        assert_eq!(ranges[1], LineRange::new(40, 41));
     }
 }
