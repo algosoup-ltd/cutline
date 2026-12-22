@@ -1,0 +1,38 @@
+[suite]
+name = "exec-4lang-v2"
+description = "Live local wall-clock execution (--mode exec, MeasuredLive) across 4 languages with 100%-green baselines: Python (fastapi), TypeScript (hono), Rust (ripgrep), and Go (gin)"
+lockfile = "benchmarks/locks/exec-4lang-v2.lock.json"
+
+[defaults]
+prs_per_repo = 5
+mode = "exec"
+modules = ["scope", "tia", "shard"]
+shards = "auto"
+target_seconds = 10
+boot_seconds = 3
+max_parallel_repos = 2
+max_runs = 100
+
+[[repos]]
+id = "fastapi"
+github = "fastapi/fastapi"
+prs = 5
+mode = "exec"
+
+[[repos]]
+id = "hono"
+github = "honojs/hono"
+prs = 5
+mode = "exec"
+
+[[repos]]
+id = "ripgrep"
+github = "BurntSushi/ripgrep"
+prs = 5
+mode = "exec"
+
+[[repos]]
+id = "gin"
+github = "gin-gonic/gin"
+prs = 5
+mode = "exec"

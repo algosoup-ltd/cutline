@@ -5,7 +5,9 @@
 //! propagate transitively to downstream packages — with ZERO sideways imports from `cutline-tia`
 //! or `cutline-shard` (enforced by `just arch-check`).
 
-use cutline_core::adapter_contract::{AdapterError, AdapterMatch, LanguageAdapter};
+use cutline_core::adapter_contract::{
+    AdapterError, AdapterMatch, LanguageAdapter, coalesce_scope_specs,
+};
 use cutline_core::cutline_config::CutlineConfig;
 use cutline_core::graph_ir::PropagationMode;
 use cutline_core::identifiers::{PackageId, RepoRelPath};
@@ -135,6 +137,9 @@ pub fn analyse_scope(req: &ScopeRequest<'_>) -> Result<ScopePlan, ScopeError> {
     }
 
     let affected_packages_vec: Vec<PackageId> = affected_packages.into_iter().collect();
+    let build_commands = coalesce_scope_specs(build_commands);
+    let lint_commands = coalesce_scope_specs(lint_commands);
+    let typecheck_commands = coalesce_scope_specs(typecheck_commands);
 
     Ok(ScopePlan {
         schema_version: SCOPE_PLAN_SCHEMA_VERSION,

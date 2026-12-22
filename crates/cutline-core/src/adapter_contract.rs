@@ -180,3 +180,94 @@ pub trait LanguageAdapter: Send + Sync {
         Ok(Vec::new())
     }
 }
+
+/// Coalesces sibling `cargo check -p <crate> ...` / `cargo clippy -p <crate> ...` specs sharing
+/// the same `(working_dir, subcommand, tail_args, env)` into a single batched `cargo` invocation
+/// (`cargo check -p c1 -p c2 ... --all-targets`), eliminating N× serial Cargo startup/metadata
+/// overhead in multi-crate Rust workspaces while keeping all other specs untouched.
+pub fn coalesce_scope_specs(specs: Vec<ExecSpec>) -> Vec<ExecSpec> {
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct CargoGroupKey {
+        working_dir: String,
+        subcommand: String,
+        tail: Vec<String>,
+        env: BTreeMap<String, String>,
+    }
+
+    let mut out: Vec<ExecSpec> = Vec::with_capacity(specs.len());
+    let mut cargo_groups: BTreeMap<CargoGroupKey, usize> = BTreeMap::new();
+
+    for spec in specs {
+        if spec.adapter_id == "rust"
+            && spec.program == "cargo"
+            && spec.args.len() >= 3
+            && matches!(spec.args[0].as_str(), "check" | "clippy")
+            && spec.args[1] == "-p"
+        {
+            let subcommand = spec.args[0].clone();
+            let crate_name = spec.args[2].clone();
+            let tail = spec.args[3..].to_vec();
+            let key = CargoGroupKey {
+                working_dir: spec.working_dir.as_str().to_owned(),
+                subcommand,
+                tail: tail.clone(),
+                env: spec.env.clone(),
+            };
+            if let Some(&idx) = cargo_groups.get(&key) {
+                let existing = &mut out[idx];
+                let insert_at = existing.args.len().saturating_sub(tail.len());
+                existing.args.insert(insert_at, crate_name);
+                existing.args.insert(insert_at, "-p".to_owned());
+                continue;
+            }
+            let idx = out.len();
+            cargo_groups.insert(key, idx);
+            out.push(spec);
+        } else {
+            out.push(spec);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Guarded invariant: sibling Rust `cargo check -p` scope commands sharing a workspace root
+    /// coalesce into a single batched `cargo check -p c1 -p c2 --all-targets` command so N crates
+    /// never pay N× serial Cargo startup/metadata resolution overhead.
+    #[test]
+    fn coalesces_sibling_cargo_scope_specs_into_one_invocation() {
+        let mk = |pkg: &str| ExecSpec {
+            adapter_id: "rust".to_owned(),
+            package_id: PackageId::new(pkg),
+            working_dir: RepoRelPath::repo_root_marker(),
+            program: "cargo".to_owned(),
+            args: vec![
+                "check".to_owned(),
+                "-p".to_owned(),
+                pkg.to_owned(),
+                "--all-targets".to_owned(),
+            ],
+            env: BTreeMap::new(),
+            selected_test_count: 0,
+            coalesced_to_files: false,
+        };
+        let batched = coalesce_scope_specs(vec![mk("crate-a"), mk("crate-b"), mk("crate-c")]);
+        assert_eq!(batched.len(), 1);
+        assert_eq!(
+            batched[0].args,
+            vec![
+                "check",
+                "-p",
+                "crate-a",
+                "-p",
+                "crate-b",
+                "-p",
+                "crate-c",
+                "--all-targets"
+            ]
+        );
+    }
+}

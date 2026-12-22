@@ -14,7 +14,7 @@ members = [
   "crates/adapters/cutline-adapter-go",
   "crates/cutline-cli",
 ]
-exclude = ["benchmarks/worktrees"]
+exclude = ["benchmarks/worktrees", ".cutline-bench-cache"]
 
 [workspace.package]
 version = "0.1.0"

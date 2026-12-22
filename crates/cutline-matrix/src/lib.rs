@@ -11,7 +11,7 @@
 //!   live shard skew, and pass/fail recall.
 
 use cutline_core::adapter_contract::{
-    AdapterMatch, CommandBuildOptions, ExecSpec, LanguageAdapter,
+    AdapterMatch, CommandBuildOptions, ExecSpec, LanguageAdapter, coalesce_scope_specs,
 };
 use cutline_core::cutline_config::CutlineConfig;
 use cutline_core::graph_ir::TestUnit;
@@ -1163,7 +1163,7 @@ fn build_all_workspace_scope_specs(
             })?;
         specs.extend(built);
     }
-    Ok(specs)
+    Ok(coalesce_scope_specs(specs))
 }
 
 fn build_workspace_specs(
@@ -1199,7 +1199,7 @@ fn build_workspace_specs(
             })?;
         specs.extend(built);
     }
-    Ok(specs)
+    Ok(coalesce_scope_specs(specs))
 }
 
 fn prepare_base_cargo_target(
@@ -1334,6 +1334,26 @@ fn run_specs_recorded(
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        // Prepend worktree-local `.venv/bin` and `node_modules/.bin` to PATH when present so
+        // `pytest`, `vitest`, `jest`, and `ruff` resolve inside isolated worktrees.
+        let mut extra_bins: Vec<PathBuf> = Vec::new();
+        let venv_bin = worktree_root.join(".venv").join("bin");
+        if venv_bin.is_dir() {
+            extra_bins.push(venv_bin);
+        }
+        let nm_bin = worktree_root.join("node_modules").join(".bin");
+        if nm_bin.is_dir() {
+            extra_bins.push(nm_bin);
+        }
+        if !extra_bins.is_empty() {
+            let mut paths = extra_bins;
+            if let Some(existing) = std::env::var_os("PATH") {
+                paths.extend(std::env::split_paths(&existing));
+            }
+            if let Ok(joined) = std::env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
+        }
         if spec.program == "cargo"
             && let Some(target_dir) = cargo_target_override
         {
@@ -1438,6 +1458,46 @@ impl WorktreeGuard {
                 "git worktree add failed for {commit_sha}: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
             )));
+        }
+        // Populate untracked local dependency environments (`node_modules`, `.venv`) into the
+        // detached worktree so JS/TS and Python test runners execute cleanly.
+        // - `node_modules` uses CoW clone (`cp -cR` on macOS / `--reflink=auto` on Linux) because
+        //   `pnpm` rejects symlinked `node_modules` ("workspace hoist directory is not a real directory").
+        // - `.venv` uses a symlink because Python venvs embed absolute script paths and work cleanly via symlink.
+        #[cfg(unix)]
+        {
+            let nm_src = repo_root.join("node_modules");
+            let nm_dst = wt_path.join("node_modules");
+            if nm_src.is_dir() && !nm_dst.exists() {
+                #[cfg(target_os = "macos")]
+                let copied = Command::new("cp")
+                    .args(["-cR"])
+                    .arg(&nm_src)
+                    .arg(&nm_dst)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                #[cfg(not(target_os = "macos"))]
+                let copied = Command::new("cp")
+                    .args(["-a", "--reflink=auto"])
+                    .arg(&nm_src)
+                    .arg(&nm_dst)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !copied {
+                    let _ = std::os::unix::fs::symlink(&nm_src, &nm_dst);
+                }
+            }
+            let venv_src = repo_root.join(".venv");
+            let venv_dst = wt_path.join(".venv");
+            if venv_src.is_dir() && !venv_dst.exists() {
+                let _ = std::os::unix::fs::symlink(&venv_src, &venv_dst);
+            }
         }
         Ok(Self {
             repo_root: repo_root.to_path_buf(),

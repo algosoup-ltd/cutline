@@ -302,6 +302,10 @@ fn has_test_or_fixture_segment(path: &str) -> bool {
             "test"
                 | "tests"
                 | "__tests__"
+                | "mdtest"
+                | "mdtests"
+                | "doctest"
+                | "doctests"
                 | "spec"
                 | "specs"
                 | "fixture"
@@ -312,7 +316,10 @@ fn has_test_or_fixture_segment(path: &str) -> bool {
                 | "golden"
                 | "__mocks__"
                 | "testdata"
-        )
+        ) || lower.starts_with("test_")
+            || lower.starts_with("test-")
+            || lower.ends_with("_test")
+            || lower.ends_with("-test")
     })
 }
 
@@ -574,6 +581,9 @@ mod tests {
             !guard.is_non_runtime_doc(&RepoRelPath::parse("tests/fixtures/docs.json").unwrap())
         );
         assert!(!guard.is_non_runtime_doc(&RepoRelPath::parse("docs/tests/sample.md").unwrap()));
+        assert!(!guard.is_non_runtime_doc(
+            &RepoRelPath::parse("crates/ty_python_semantic/resources/mdtest/narrow.md").unwrap()
+        ));
         assert!(!guard.is_non_runtime_doc(&RepoRelPath::parse("tests/snapshots/out.txt").unwrap()));
         assert!(!guard.is_non_runtime_doc(&RepoRelPath::parse("requirements.txt").unwrap()));
     }
