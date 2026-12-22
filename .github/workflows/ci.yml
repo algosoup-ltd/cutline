@@ -39,14 +39,14 @@ jobs:
 
       - name: Architecture DAG check
         run: |
-          for core_mod in cutline-tia cutline-shard; do
+          for core_mod in cutline-tia cutline-shard cutline-matrix; do
             if cargo tree -p "$core_mod" --edges normal | grep -E "tree-sitter|cutline-adapter-"; then
               echo "ERROR: $core_mod must never depend on grammars or adapters"
               exit 1
             fi
           done
           for crate in cutline-adapter-rust cutline-adapter-ts cutline-adapter-python cutline-adapter-go cutline-adapter-generic; do
-            if cargo tree -p "$crate" --edges normal | grep -E "cutline-tia|cutline-shard|cutline-cli"; then
+            if cargo tree -p "$crate" --edges normal | grep -E "cutline-tia|cutline-shard|cutline-matrix|cutline-cli"; then
               echo "ERROR: $crate must depend only on cutline-core"
               exit 1
             fi
