@@ -80,6 +80,21 @@ pub fn extract_rust_fragment(
 
     extract_items_in_scope(root, &[], &mut ctx);
 
+    // Register top-level `tests/<stem>.rs` compile-only or macro-generated integration test
+    // targets so `cargo test --test <stem>` still catches regressions when they have 0 `#[test]`.
+    if ctx.tests.is_empty()
+        && let Some(stem) = top_level_rust_integration_test_stem(workspace, path)
+    {
+        ctx.tests.push(TestUnit {
+            id: TestId::new("rust", path, "__compile__"),
+            adapter: "rust".to_owned(),
+            package: workspace.package_id.clone(),
+            file: path.clone(),
+            symbol_name: None,
+            filter_token: format!("__test_target__:{stem}"),
+        });
+    }
+
     let top_level_hash = ContentHash::hash_tokens(ctx.top_level_tokens.iter().copied());
     let is_test_file = is_rust_integration_test_path(path)
         || (!ctx.tests.is_empty() && ctx.symbols.iter().all(|s| s.is_test));
@@ -380,7 +395,18 @@ fn extract_rust_use_edges(
                 };
                 (src, second)
             } else {
-                return; // External crate or std
+                // External crate or `std` import: preserve with `target_path: None` so changes to
+                // external imports still trigger semantic file diffs.
+                ctx.imports.push(ImportEdge {
+                    target_path: None,
+                    raw_specifier: trimmed.to_owned(),
+                    imported_names: extract_imported_idents_from_use(trimmed),
+                    is_wildcard: trimmed.contains('*'),
+                    is_reexport,
+                    is_unresolved: false,
+                    is_type_only: false,
+                });
+                return;
             }
         }
     };
@@ -637,6 +663,29 @@ fn clean_type_ident(raw: &str) -> String {
 
 fn is_rust_integration_test_path(path: &RepoRelPath) -> bool {
     path.as_str().starts_with("tests/") || path.as_str().contains("/tests/")
+}
+
+/// Returns the Cargo integration test target stem when `path` is directly `<crate_root>/tests/<stem>.rs`
+/// (excluding nested helper modules like `tests/common/mod.rs` or `tests/support/helpers.rs`).
+fn top_level_rust_integration_test_stem(
+    workspace: &AdapterMatch,
+    path: &RepoRelPath,
+) -> Option<String> {
+    let ws_prefix = if workspace.workspace_root.is_root_marker() {
+        String::new()
+    } else {
+        format!("{}/", workspace.workspace_root.as_str())
+    };
+    let rel = path.as_str().strip_prefix(&ws_prefix)?;
+    let rest = rel.strip_prefix("tests/")?;
+    if rest.contains('/') {
+        return None;
+    }
+    let stem = rest.strip_suffix(".rs")?;
+    if stem.is_empty() || stem == "mod" {
+        return None;
+    }
+    Some(stem.to_owned())
 }
 
 fn node_text<'a>(node: Node<'a>, source: &'a [u8]) -> &'a str {

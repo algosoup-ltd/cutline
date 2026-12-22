@@ -371,18 +371,29 @@ fn extract_import_statement<'a>(node: Node<'a>, ctx: &mut PyExtractCtx<'a>) {
         if mod_name.is_empty() {
             continue;
         }
-        if let PythonImportResolution::Resolved(target) =
-            resolve_python_import(ctx.repo_root, ctx.workspace, ctx.path, 0, mod_name)
-        {
-            ctx.imports.push(ImportEdge {
-                target_path: Some(target),
-                raw_specifier: mod_name.to_owned(),
-                imported_names: Vec::new(),
-                is_wildcard: true,
-                is_reexport: ctx.is_init_barrel,
-                is_unresolved: false,
-                is_type_only: false,
-            });
+        match resolve_python_import(ctx.repo_root, ctx.workspace, ctx.path, 0, mod_name) {
+            PythonImportResolution::Resolved(target) => {
+                ctx.imports.push(ImportEdge {
+                    target_path: Some(target),
+                    raw_specifier: mod_name.to_owned(),
+                    imported_names: Vec::new(),
+                    is_wildcard: true,
+                    is_reexport: ctx.is_init_barrel,
+                    is_unresolved: false,
+                    is_type_only: false,
+                });
+            }
+            PythonImportResolution::External => {
+                ctx.imports.push(ImportEdge {
+                    target_path: None,
+                    raw_specifier: mod_name.to_owned(),
+                    imported_names: Vec::new(),
+                    is_wildcard: true,
+                    is_reexport: ctx.is_init_barrel,
+                    is_unresolved: false,
+                    is_type_only: false,
+                });
+            }
         }
     }
 }
@@ -455,18 +466,21 @@ fn extract_import_from_statement<'a>(node: Node<'a>, ctx: &mut PyExtractCtx<'a>)
         }
     }
 
-    // 2. Resolve the base module itself for symbol imports (or wildcard imports).
-    if (is_wildcard || !remaining_symbols.is_empty())
-        && let PythonImportResolution::Resolved(target) = resolve_python_import(
+    // 2. Resolve the base module itself for symbol imports (or wildcard imports), preserving
+    //    external/renamed imports with `target_path: None` so import edits never diff as no-ops.
+    if is_wildcard || !remaining_symbols.is_empty() {
+        let target_path = match resolve_python_import(
             ctx.repo_root,
             ctx.workspace,
             ctx.path,
             leading_dots,
             &module_path,
-        )
-    {
+        ) {
+            PythonImportResolution::Resolved(target) => Some(target),
+            PythonImportResolution::External => None,
+        };
         ctx.imports.push(ImportEdge {
-            target_path: Some(target),
+            target_path,
             raw_specifier: format!("{}{module_path}", ".".repeat(leading_dots)),
             imported_names: remaining_symbols,
             is_wildcard,

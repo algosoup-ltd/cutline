@@ -41,12 +41,18 @@ pub fn build_cargo_test_commands(
         return Ok(Vec::new());
     }
 
-    let filters: Vec<String> = selected_tests
-        .iter()
-        .map(|t| t.filter_token.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let mut test_targets: Vec<String> = Vec::new();
+    let mut filters_set: BTreeSet<String> = BTreeSet::new();
+    for t in selected_tests {
+        if let Some(stem) = t.filter_token.strip_prefix("__test_target__:") {
+            test_targets.push(stem.to_owned());
+        } else {
+            filters_set.insert(t.filter_token.clone());
+        }
+    }
+    test_targets.sort();
+    test_targets.dedup();
+    let filters: Vec<String> = filters_set.into_iter().collect();
 
     let is_locked_exact = options.disable_coalescing
         || selected_tests
@@ -78,8 +84,28 @@ pub fn build_cargo_test_commands(
         }]);
     }
 
-    // Chunk filters under `max_cli_arg_bytes` so exact boulder splits never overflow ARG_MAX.
+    // Emit dedicated `--test <stem>` commands for compile-only / macro integration test targets.
     let mut specs = Vec::new();
+    for stem in test_targets {
+        specs.push(ExecSpec {
+            adapter_id: "rust".to_owned(),
+            package_id: workspace.package_id.clone(),
+            working_dir: working_dir.clone(),
+            program: "cargo".to_owned(),
+            args: vec![
+                "test".to_owned(),
+                "-p".to_owned(),
+                crate_name.clone(),
+                "--test".to_owned(),
+                stem,
+            ],
+            env: BTreeMap::new(),
+            selected_test_count: 1,
+            coalesced_to_files: true,
+        });
+    }
+
+    // Chunk filters under `max_cli_arg_bytes` so exact boulder splits never overflow ARG_MAX.
     let mut current = Vec::new();
     let mut bytes = 0usize;
     let budget = config.max_cli_arg_bytes.saturating_sub(64).max(256);

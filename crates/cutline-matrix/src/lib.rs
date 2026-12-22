@@ -258,7 +258,7 @@ fn evaluate_pr_replay(
         .map(|m| m.len());
 
     let total_tests = tia_plan.total_discovered_tests.max(all_tests.len());
-    let coedited_recall = compute_coedited_test_recall(&tia_plan);
+    let coedited_recall = compute_coedited_test_recall(&tia_plan, &all_tests);
 
     // Estimate baseline wall-clock (preferring real GHA baseline when configured).
     let baseline_shard = pack_shards_with_options(
@@ -848,15 +848,29 @@ fn aggregate_summaries(
     rows
 }
 
-fn compute_coedited_test_recall(plan: &SelectionPlan) -> Option<f64> {
+fn compute_coedited_test_recall(plan: &SelectionPlan, all_tests: &[TestUnit]) -> Option<f64> {
     if plan.mode == SelectionMode::FullFallback {
         return Some(100.0);
     }
-    let edited_test_files: Vec<&RepoRelPath> = plan
-        .changed_files
-        .iter()
-        .filter(|p| is_likely_test_path(p.as_str()))
-        .collect();
+    let no_op_set: BTreeSet<&str> = plan.no_op_files.iter().map(|p| p.as_str()).collect();
+    let known_test_files: BTreeSet<&str> = all_tests.iter().map(|t| t.file.as_str()).collect();
+
+    // If the repo discovered zero tests at all, fall back to filename heuristics so a broken
+    // adapter discovery gap is loudly caught and disqualified rather than silently skipped.
+    let edited_test_files: Vec<&RepoRelPath> = if known_test_files.is_empty() {
+        plan.changed_files
+            .iter()
+            .filter(|p| is_likely_test_path(p.as_str()) && !no_op_set.contains(p.as_str()))
+            .collect()
+    } else {
+        // Intersect strictly with actual runnable test files present at `head_rev` (excluding
+        // deleted files, snapshots, fixtures, release `package.json` bumps, Go benchmark/helper-
+        // only `*_test.go` files, and AST-verified comment/whitespace-only no-op edits).
+        plan.changed_files
+            .iter()
+            .filter(|p| known_test_files.contains(p.as_str()) && !no_op_set.contains(p.as_str()))
+            .collect()
+    };
     if edited_test_files.is_empty() {
         return None;
     }
@@ -1204,5 +1218,72 @@ mod tests {
         let tia_row = summaries.iter().find(|r| r.combo == "tia").unwrap();
         assert!(tia_row.disqualified);
         assert_eq!(tia_row.failing_pr_recall_pct, Some(0.0));
+    }
+
+    // Guards against false co-edited recall disqualifications on snapshots, release manifests,
+    // and comment-only test edits while still catching real missed runnable tests.
+    #[test]
+    fn coedited_recall_filters_non_runnable_and_noop_files_while_catching_real_misses() {
+        use cutline_core::identifiers::{PackageId, TestId};
+
+        let real_test_file = RepoRelPath::parse("tests/auth.spec.ts").unwrap();
+        let noop_test_file = RepoRelPath::parse("tests/noop.spec.ts").unwrap();
+        let snap_file = RepoRelPath::parse("tests/snapshots/a.snap").unwrap();
+        let pkg_file = RepoRelPath::parse("packages/tests/package.json").unwrap();
+
+        let all_tests = vec![
+            TestUnit {
+                id: TestId::new("ts", &real_test_file, "logs in"),
+                adapter: "ts".to_owned(),
+                package: PackageId::new("app"),
+                file: real_test_file.clone(),
+                symbol_name: None,
+                filter_token: "logs in".to_owned(),
+            },
+            TestUnit {
+                id: TestId::new("ts", &noop_test_file, "noop"),
+                adapter: "ts".to_owned(),
+                package: PackageId::new("app"),
+                file: noop_test_file.clone(),
+                symbol_name: None,
+                filter_token: "noop".to_owned(),
+            },
+        ];
+
+        let plan = SelectionPlan {
+            schema_version: 1,
+            base_rev: "a".to_owned(),
+            head_rev: "b".to_owned(),
+            mode: SelectionMode::Selected,
+            fallback_reasons: Vec::new(),
+            fallback_packages: Vec::new(),
+            changed_files: vec![
+                real_test_file.clone(),
+                noop_test_file.clone(),
+                snap_file,
+                pkg_file,
+            ],
+            no_op_files: vec![noop_test_file],
+            changed_symbols: Vec::new(),
+            selected_tests: vec![all_tests[0].clone()],
+            total_discovered_tests: 2,
+            skipped_tests: 1,
+            reduction_pct: 50.0,
+            analysis_ms: 10,
+            cache_hit: true,
+            cache_delta_files: 1,
+            coverage_hits: 0,
+            traces: Vec::new(),
+            commands: Vec::new(),
+        };
+        assert_eq!(compute_coedited_test_recall(&plan, &all_tests), Some(100.0));
+
+        // Missing the real semantically modified runnable test still scores 0.0%.
+        let mut missed_plan = plan;
+        missed_plan.selected_tests.clear();
+        assert_eq!(
+            compute_coedited_test_recall(&missed_plan, &all_tests),
+            Some(0.0)
+        );
     }
 }

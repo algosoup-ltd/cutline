@@ -176,18 +176,29 @@ fn extract_import_declaration<'a>(node: Node<'a>, ctx: &mut GoExtractCtx<'a>) {
                     .trim_matches('"')
                     .trim_matches('`')
                     .to_owned();
-                for target_file in
-                    resolve_go_import_files(ctx.repo_root, ctx.workspace, &import_path)
-                {
+                let resolved = resolve_go_import_files(ctx.repo_root, ctx.workspace, &import_path);
+                if resolved.is_empty() {
                     ctx.imports.push(ImportEdge {
-                        target_path: Some(target_file),
-                        raw_specifier: import_path.clone(),
+                        target_path: None,
+                        raw_specifier: import_path,
                         imported_names: Vec::new(),
                         is_wildcard: true,
                         is_reexport: false,
                         is_unresolved: false,
                         is_type_only: false,
                     });
+                } else {
+                    for target_file in resolved {
+                        ctx.imports.push(ImportEdge {
+                            target_path: Some(target_file),
+                            raw_specifier: import_path.clone(),
+                            imported_names: Vec::new(),
+                            is_wildcard: true,
+                            is_reexport: false,
+                            is_unresolved: false,
+                            is_type_only: false,
+                        });
+                    }
                 }
             }
             continue;

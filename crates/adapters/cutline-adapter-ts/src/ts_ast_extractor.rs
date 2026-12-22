@@ -219,7 +219,17 @@ fn extract_import_statement<'a>(node: Node<'a>, ctx: &mut TsExtractCtx<'a>) {
                 is_type_only,
             });
         }
-        TsImportResolution::External => {}
+        TsImportResolution::External => {
+            ctx.imports.push(ImportEdge {
+                target_path: None,
+                raw_specifier: specifier,
+                imported_names,
+                is_wildcard,
+                is_reexport: false,
+                is_unresolved: false,
+                is_type_only,
+            });
+        }
         TsImportResolution::UnresolvedLocal => {
             ctx.imports.push(ImportEdge {
                 target_path: None,
@@ -327,7 +337,17 @@ fn extract_export_statement<'a>(node: Node<'a>, ctx: &mut TsExtractCtx<'a>) {
                     is_type_only,
                 });
             }
-            TsImportResolution::External => {}
+            TsImportResolution::External => {
+                ctx.imports.push(ImportEdge {
+                    target_path: None,
+                    raw_specifier: specifier,
+                    imported_names: exported_names,
+                    is_wildcard,
+                    is_reexport: true,
+                    is_unresolved: false,
+                    is_type_only,
+                });
+            }
             TsImportResolution::UnresolvedLocal => {
                 ctx.imports.push(ImportEdge {
                     target_path: None,
@@ -859,6 +879,8 @@ pub fn is_ts_test_path(path: &RepoRelPath) -> bool {
     name.contains(".spec.")
         || name.contains(".test.")
         || (s.contains("/__tests__/") && is_ts_source_ext(path))
+        || (matches!(name, "test.ts" | "test.js" | "test.mts" | "test.mjs")
+            && (s.contains("/tests/") || s.contains("/test/")))
 }
 
 fn is_ts_test_path_for_workspace(workspace: &AdapterMatch, path: &RepoRelPath) -> bool {

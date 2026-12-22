@@ -138,8 +138,13 @@ pub fn analyse_impact_with_inventory(
 
     // 3. Load cached graph snapshot (with ancestor incremental delta sync) or index cold at `head`.
     let mut cache_warnings: Vec<FallbackReason> = Vec::new();
-    let (graph, cache_was_hit, cache_delta_files, coverage_index) =
-        load_or_build_graph(req, &workspaces, &resolved_head, &mut cache_warnings)?;
+    let (graph, cache_was_hit, cache_delta_files, coverage_index) = load_or_build_graph(
+        req,
+        &guard,
+        &workspaces,
+        &resolved_head,
+        &mut cache_warnings,
+    )?;
 
     let all_tests = graph.all_tests();
     let total_discovered_tests = all_tests.len();
@@ -206,6 +211,7 @@ pub fn analyse_impact_with_inventory(
                 fallback_reasons: global_reasons,
                 fallback_packages: Vec::new(),
                 changed_files,
+                no_op_files: Vec::new(),
                 changed_symbols: Vec::new(),
                 selected_tests: all_tests.clone(),
                 total_discovered_tests,
@@ -232,6 +238,7 @@ pub fn analyse_impact_with_inventory(
 
     // 5. Diff each changed file's base vs head AST fragments & collect seeds/triggers.
     let mut seeds: Vec<ImpactSeed> = Vec::new();
+    let mut no_op_files: Vec<RepoRelPath> = Vec::new();
     let mut changed_symbols: Vec<SymbolId> = Vec::new();
     let mut head_fragments_for_boundary: Vec<FileFragment> = Vec::new();
     let mut informational_reasons: Vec<FallbackReason> = Vec::new();
@@ -316,7 +323,9 @@ pub fn analyse_impact_with_inventory(
         };
 
         match diff_fragments(base_frag.as_ref(), head_frag.as_ref()) {
-            FileDiffOutcome::NoSemanticChange => {}
+            FileDiffOutcome::NoSemanticChange => {
+                no_op_files.push(entry.path.clone());
+            }
             FileDiffOutcome::WholeFileChanged { reason } => {
                 seeds.push(ImpactSeed {
                     path: entry.path.clone(),
@@ -392,6 +401,7 @@ pub fn analyse_impact_with_inventory(
                 fallback_reasons: global_reasons,
                 fallback_packages: Vec::new(),
                 changed_files,
+                no_op_files,
                 changed_symbols,
                 selected_tests: all_tests.clone(),
                 total_discovered_tests: total,
@@ -493,6 +503,7 @@ pub fn analyse_impact_with_inventory(
             fallback_reasons,
             fallback_packages: fallback_packages.into_iter().collect(),
             changed_files,
+            no_op_files,
             changed_symbols,
             selected_tests,
             total_discovered_tests,
@@ -511,6 +522,7 @@ pub fn analyse_impact_with_inventory(
 
 fn load_or_build_graph(
     req: &AnalyseRequest<'_>,
+    guard: &FailClosedGuard,
     workspaces: &[AdapterMatch],
     resolved_head: &str,
     cache_warnings: &mut Vec<FallbackReason>,
@@ -527,15 +539,25 @@ fn load_or_build_graph(
                 }
 
                 // Ancestor-aware incremental delta sync: patch the cached graph from any known
-                // commit `snapshot.git_rev..resolved_head` ONLY when all changes are in-place
-                // modifications (no added/deleted/renamed files that could leave stale import
-                // edges in unchanged sibling files) and no workspace manifests changed.
+                // commit `snapshot.git_rev..resolved_head` when every adapted-code change is an
+                // in-place modification (ignoring added/deleted/renamed non-graph docs, changelogs,
+                // or unadapted assets that are never stored in `graph.fragments`) and no workspace
+                // manifests changed.
                 if snapshot.workspaces == workspaces
                     && GitDiffReader::resolve_commit(req.repo_root, &snapshot.git_rev).is_ok()
                     && let Ok(delta) =
                         GitDiffReader::diff_files(req.repo_root, &snapshot.git_rev, resolved_head)
                     && delta.len() <= req.config.cache_max_delta_files
-                    && delta.iter().all(|c| matches!(c.kind, ChangeKind::Modified))
+                    && delta.iter().all(|c| match &c.kind {
+                        ChangeKind::Modified => true,
+                        ChangeKind::Added | ChangeKind::Deleted => {
+                            is_non_graph_path(guard, req.adapters, workspaces, &c.path)
+                        }
+                        ChangeKind::Renamed { from } => {
+                            is_non_graph_path(guard, req.adapters, workspaces, &c.path)
+                                && is_non_graph_path(guard, req.adapters, workspaces, from)
+                        }
+                    })
                     && !delta.iter().any(|c| is_workspace_manifest(&c.path))
                 {
                     let delta_count = delta.len();
@@ -548,6 +570,9 @@ fn load_or_build_graph(
                     )> = Vec::new();
 
                     for change in &delta {
+                        if is_non_graph_path(guard, req.adapters, workspaces, &change.path) {
+                            continue;
+                        }
                         match &change.kind {
                             ChangeKind::Deleted => {
                                 deleted_paths.push(change.path.clone());
@@ -633,6 +658,18 @@ fn load_or_build_graph(
         0,
         preserved_coverage,
     ))
+}
+
+fn is_non_graph_path(
+    guard: &FailClosedGuard,
+    adapters: &[&dyn LanguageAdapter],
+    workspaces: &[AdapterMatch],
+    path: &RepoRelPath,
+) -> bool {
+    if guard.is_non_runtime_doc(path) {
+        return true;
+    }
+    select_adapter_for_path(adapters, workspaces, path).is_none_or(|(a, _)| a.id() == "generic")
 }
 
 fn is_workspace_manifest(path: &RepoRelPath) -> bool {
@@ -896,6 +933,7 @@ fn build_shallow_fallback(
         fallback_reasons: vec![FallbackReason::ShallowHistory { detail }],
         fallback_packages: Vec::new(),
         changed_files: Vec::new(),
+        no_op_files: Vec::new(),
         changed_symbols: Vec::new(),
         selected_tests: Vec::new(),
         total_discovered_tests: 0,

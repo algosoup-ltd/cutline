@@ -90,10 +90,26 @@ fn inspect_package_json(
         })
         .unwrap_or("");
 
+    let all_scripts_text: String = val
+        .get("scripts")
+        .and_then(|s| s.as_object())
+        .map(|map| {
+            map.values()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+
     let runner = if has_dep("vitest") || test_script.contains("vitest") {
         "vitest"
     } else if has_dep("jest") || test_script.contains("jest") {
         "jest"
+    } else if has_dep("borp")
+        || all_scripts_text.contains("node --test")
+        || all_scripts_text.contains("borp")
+    {
+        "node-test"
     } else {
         return Ok(None);
     };
@@ -234,13 +250,66 @@ fn extract_js_string_array_prop(scope: &str, key: &str) -> Option<Vec<String>> {
     let key_idx = scope.find(key)?;
     let after_key = &scope[key_idx..];
     let open = after_key.find('[')?;
-    let close = after_key[open..].find(']')?;
-    let inner = &after_key[open + 1..open + close];
+    // Scan for the matching `]` while respecting string literals so glob character classes like
+    // `'**/__tests__/**/*.spec.[tj]s'` do not prematurely terminate the JS array literal.
+    let bytes = after_key.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut bracket_depth = 0usize;
+    let mut close: Option<usize> = None;
+    let mut i = open;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' | b'`' => quote = Some(b),
+                b'[' => bracket_depth += 1,
+                b']' => {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                    if bracket_depth == 0 {
+                        close = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let close = close?;
+    let inner = &after_key[open + 1..close];
     let mut items = Vec::new();
     let mut current = String::new();
     let mut brace_depth = 0usize;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
     for ch in inner.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            current.push(ch);
+            continue;
+        }
         match ch {
+            '\'' | '"' | '`' => {
+                in_quote = Some(ch);
+                current.push(ch);
+            }
             '{' => {
                 brace_depth += 1;
                 current.push(ch);
@@ -361,4 +430,35 @@ fn strip_jsonc_comments_and_trailing_commas(input: &str) -> String {
         idx += 1;
     }
     cleaned
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    // Guards against JS glob character classes (`[tj]s`) truncating `include: [...]` parsing
+    // and verifies native `node --test` / `borp` workspace detection.
+    #[test]
+    fn parses_glob_character_classes_and_detects_node_test_runner() {
+        let globs = extract_js_string_array_prop(
+            "test: { include: ['**/__tests__/**/*.spec.[tj]s', 'src/*.test.[jt]sx'] }",
+            "include:",
+        )
+        .unwrap();
+        assert_eq!(
+            globs,
+            vec!["**/__tests__/**/*.spec.[tj]s", "src/*.test.[jt]sx"]
+        );
+
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"fastify-like","devDependencies":{"borp":"^0.15.0"},"scripts":{"unit":"borp -p 'test/**/*.test.js'"}}"#,
+        )
+        .unwrap();
+        let found = detect_js_workspaces(dir.path()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].runner, "node-test");
+    }
 }
