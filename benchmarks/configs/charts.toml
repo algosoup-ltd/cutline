@@ -103,7 +103,8 @@ display = "LanceDB"
 meta = "Rust · Python · TS"
 
 [audit_bottleneck]
-filename = "article-ci-bottleneck.png"
+filename = "ci-bottleneck.png"
+launch_filename = "article-ci-bottleneck.png"
 width = 1120
 height = 592
 title = "Where GitHub Actions PR time actually goes"
@@ -158,18 +159,27 @@ label = "critical-path time in Docker"
 detail = "Docker was the #1 PR bottleneck in 0 of 50 audited repositories"
 
 [strategy_matrix]
-filename = "article-cutline-matrix.png"
+filename = "cutline-matrix.png"
+launch_filename = "article-cutline-matrix.png"
 width = 1120
 height = 664
 title = "The cutline matrix tradeoff: PR wait vs. runner compute"
 subtitle_template = "Exact 4-mode empirical matrix across {total_prs} locked PRs ({repos_count} repos) · Amdahl model anchored to live GHA p75 durations"
 
 [languages_chart]
-filename = "article-languages.png"
+filename = "languages-50x20.png"
+launch_filename = "article-languages.png"
 width = 1120
 height = 624
 title = "Consistent gains across all four languages and polyglot"
 subtitle_template = "{total_prs} locked PRs across {repos_count} open-source repositories · 0 errors · {coedited_recall_pct}% co-edited recall"
+
+[architecture_flow]
+filename = "architecture-flow.png"
+width = 1120
+height = 416
+title = "How Cutline works"
+subtitle_template = "Runs inside GitHub Actions · zero external servers · {cache_mib} MiB cache · {warm_ms}ms warm analysis"
 
 [[language_groups]]
 name = "Rust"

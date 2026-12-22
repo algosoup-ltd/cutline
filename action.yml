@@ -1,6 +1,9 @@
 name: "Cutline CI Accelerator"
 description: "Drop-in, zero-server Test Impact Analysis and timing-aware LPT sharding inside GitHub Actions."
 author: "Algosoup"
+branding:
+  icon: "scissors"
+  color: "gray-dark"
 
 inputs:
   mode:
