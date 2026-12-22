@@ -1441,6 +1441,119 @@ def render_languages_chart(cfg: dict[str, Any], totals: dict[str, Any], by_id: d
     return doc_html, int(spec["width"]), int(spec["height"]), str(spec["filename"])
 
 
+def render_architecture_flow(cfg: dict[str, Any], totals: dict[str, Any]) -> tuple[str, int, int, str]:
+    spec = cfg["architecture_flow"]
+    theme = cfg["theme"]
+    meta = cfg["meta"]
+
+    subtitle = spec["subtitle_template"]
+
+    connector_svg = (
+        '<div class="conn">'
+        '<svg width="28" height="16" viewBox="0 0 28 16" fill="none">'
+        '<path d="M2 8H24M24 8L19 3.5M24 8L19 12.5" stroke="#3F3F46" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>'
+        "</svg>"
+        "</div>"
+    )
+
+    doc_html = f"""<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+{base_css(theme, spec['width'], spec['height'])}
+  body {{ padding: 36px 48px 28px 48px; }}
+  .top-bar {{ margin-bottom: 20px; }}
+  .title {{ font-size: 28px; }}
+  .card {{
+    padding: 28px 32px;
+    justify-content: center;
+  }}
+  .flow {{
+    display: grid;
+    grid-template-columns: 1fr 36px 1fr 36px 1fr 36px 1fr;
+    align-items: stretch;
+  }}
+  .node {{
+    background: var(--bg-card-2);
+    border: 1px solid var(--border-card);
+    border-radius: 10px;
+    padding: 20px 20px 22px 20px;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-start;
+  }}
+  .node.focus {{
+    border-color: #3A3A44;
+  }}
+  .step-num {{
+    font-size: 11px;
+    color: var(--ink-3);
+    letter-spacing: 0.04em;
+  }}
+  .node-title {{
+    margin-top: 10px;
+    font-size: 15px;
+    font-weight: 620;
+    color: #ffffff;
+    line-height: 1.25;
+  }}
+  .node-sub {{
+    margin-top: 8px;
+    font-size: 12.5px;
+    color: var(--ink-2);
+    line-height: 1.4;
+  }}
+  .conn {{
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }}
+</style>
+</head>
+<body>
+  <div class="top-bar">
+    <div>
+      <div class="title">{html.escape(spec['title'])}</div>
+      <div class="subtitle">{html.escape(subtitle)}</div>
+    </div>
+  </div>
+  <div class="card">
+    <div class="flow">
+      <div class="node">
+        <div class="step-num mono">01</div>
+        <div class="node-title">Pull Request Diff</div>
+        <div class="node-sub">Reads changed files and cached graph</div>
+      </div>
+      {connector_svg}
+      <div class="node focus">
+        <div class="step-num mono">02</div>
+        <div class="node-title">Test Impact Analysis</div>
+        <div class="node-sub">Skips untouched tests safely</div>
+      </div>
+      {connector_svg}
+      <div class="node focus">
+        <div class="step-num mono">03</div>
+        <div class="node-title">GitHub Actions Sharding</div>
+        <div class="node-sub">Splits remaining tests across runners</div>
+      </div>
+      {connector_svg}
+      <div class="node">
+        <div class="step-num mono">04</div>
+        <div class="node-title">Native Test Runners</div>
+        <div class="node-sub">cargo, pytest, vitest, jest, or go test</div>
+      </div>
+    </div>
+  </div>
+  <div class="footer">
+    <div class="brand"><span class="brand-mark"></span>{html.escape(meta['brand'])}</div>
+    <div class="foot-note">Single static Rust binary · state stored in GitHub actions/cache · {html.escape(meta['license'])}</div>
+  </div>
+</body>
+</html>"""
+    return doc_html, int(spec["width"]), int(spec["height"]), str(spec["filename"])
+
+
 def screenshot_html(chrome: str, html_doc: str, width: int, height: int, out_png: Path) -> None:
     out_png.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="cutline-charts-") as tmp:
@@ -1496,11 +1609,20 @@ def main() -> None:
     jobs: list[tuple[str, int, int, str]] = []
     if args.suite in ("readme", "all"):
         jobs.append(render_readme_hero(cfg, totals, by_id))
-    if args.suite in ("launch", "all"):
-        jobs.append(render_social_cover(cfg, totals, by_id))
+        jobs.append(render_architecture_flow(cfg, totals))
         jobs.append(render_audit_bottleneck(cfg, totals))
         jobs.append(render_strategy_matrix(cfg, totals))
         jobs.append(render_languages_chart(cfg, totals, by_id))
+    if args.suite in ("launch", "all"):
+        jobs.append(render_social_cover(cfg, totals, by_id))
+        for fn, sec in (
+            (render_audit_bottleneck(cfg, totals), "audit_bottleneck"),
+            (render_strategy_matrix(cfg, totals), "strategy_matrix"),
+            (render_languages_chart(cfg, totals, by_id), "languages_chart"),
+        ):
+            html_doc, w, h, default_name = fn
+            launch_name = str(cfg[sec].get("launch_filename", default_name))
+            jobs.append((html_doc, w, h, launch_name))
 
     for html_doc, w, h, filename in jobs:
         screenshot_html(chrome, html_doc, w, h, out_dir / filename)
