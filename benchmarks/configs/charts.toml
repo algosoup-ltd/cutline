@@ -1,0 +1,192 @@
+# Declarative chart specification for `just charts`.
+# All numeric benchmark series are computed live from the `--snapshot` JSON
+# (supports both tracked summary baselines and raw `benchmarks/runner.py` runs).
+
+[meta]
+brand = "Cutline"
+repo_label = "github.com/algosoup-ltd/cutline"
+license = "Apache 2.0"
+
+[theme]
+# Pure calibrated neutral monochrome luminance ramp (zero glow, zero gradients)
+bg_canvas = "#050506"
+bg_card = "#0C0C0E"
+bg_card_elevated = "#121215"
+bg_rail = "#17171B"
+border_card = "#222227"
+border_hairline = "#1B1B20"
+ink_primary = "#F4F4F5"
+ink_secondary = "#A1A1AA"
+ink_muted = "#71717A"
+bar_primary = "#F4F4F5"
+bar_mid = "#A1A1AA"
+bar_dim = "#52525B"
+bar_base = "#3A3A42"
+
+[readme_hero]
+filename = "benchmark-50x20.png"
+width = 1120
+height = 760
+title = "1,000 real pull requests across 50 open-source repos"
+subtitle_template = "20 consecutive unmodified PRs per repo · {wait_saved_pct}% avg PR wait cut ({wait_saved_hours}h saved) · {coedited_recall_pct}% co-edited recall · {warm_ms}ms median warm analysis"
+
+[[readme_hero.repos]]
+id = "meilisearch"
+display = "Meilisearch"
+meta = "Rust · 20 PRs"
+
+[[readme_hero.repos]]
+id = "tokio"
+display = "Tokio"
+meta = "Rust · 20 PRs"
+
+[[readme_hero.repos]]
+id = "pytest"
+display = "pytest"
+meta = "Python · 20 PRs"
+
+[[readme_hero.repos]]
+id = "tailscale"
+display = "Tailscale"
+meta = "Go · 20 PRs"
+
+[[readme_hero.repos]]
+id = "astro"
+display = "Astro"
+meta = "TypeScript · 20 PRs"
+
+[[readme_hero.repos]]
+id = "argo-cd"
+display = "Argo CD"
+meta = "Go · 20 PRs"
+
+[[readme_hero.repos]]
+id = "lancedb"
+display = "LanceDB"
+meta = "Rust · Python · TS"
+
+[[readme_hero.repos]]
+id = "pydantic"
+display = "Pydantic"
+meta = "Python · Rust"
+
+[social_cover]
+filename = "linkedin-cover.png"
+width = 1200
+height = 627
+title = "Cutline vs. GitHub Actions"
+subtitle_template = "{total_prs} consecutive pull requests across {repos_count} open-source repositories"
+
+[[social_cover.repos]]
+id = "meilisearch"
+display = "Meilisearch"
+meta = "Rust"
+
+[[social_cover.repos]]
+id = "tokio"
+display = "Tokio"
+meta = "Rust"
+
+[[social_cover.repos]]
+id = "pytest"
+display = "pytest"
+meta = "Python"
+
+[[social_cover.repos]]
+id = "astro"
+display = "Astro"
+meta = "TypeScript"
+
+[[social_cover.repos]]
+id = "lancedb"
+display = "LanceDB"
+meta = "Rust · Python · TS"
+
+[audit_bottleneck]
+filename = "article-ci-bottleneck.png"
+width = 1120
+height = 592
+title = "Where GitHub Actions PR time actually goes"
+subtitle = "Live audit of 50 active open-source repos · 1,891 jobs · 171 runner-hours classified (99.4% coverage)"
+footer = "50-repo live GitHub Actions workflow audit · Docker was the #1 bottleneck in 0 of 50 repositories"
+
+[[audit_bottleneck.buckets]]
+name = "Test Execution"
+detail = "Unit, integration & browser E2E"
+critical_path_pct = 68.3
+compute_pct = 63.0
+wins = "35 / 50 repos"
+tone = "primary"
+
+[[audit_bottleneck.buckets]]
+name = "Compile & Build"
+detail = "Cargo, TypeScript, Go & native toolchains"
+critical_path_pct = 17.9
+compute_pct = 15.9
+wins = "8 / 50 repos"
+tone = "mid"
+
+[[audit_bottleneck.buckets]]
+name = "CI & Environment Overhead"
+detail = "Checkout, deps, cache · Docker is only 0.9%"
+critical_path_pct = 9.8
+compute_pct = 15.9
+wins = "1 / 50 repos"
+tone = "dim"
+
+[[audit_bottleneck.buckets]]
+name = "Lint, Typecheck & Docs"
+detail = "Static formatting, checks & benchmarks"
+critical_path_pct = 4.0
+compute_pct = 5.2
+wins = "6 / 50 repos"
+tone = "dim"
+
+[[audit_bottleneck.callouts]]
+value = "90%"
+label = "run zero test selection"
+detail = "45 of 50 repos execute their entire test suite on a 3-line helper edit"
+
+[[audit_bottleneck.callouts]]
+value = "32%"
+label = "hit severe shard skew"
+detail = "16 of 50 repos suffer straggler runners (up to 20.8x skew on Bevy)"
+
+[[audit_bottleneck.callouts]]
+value = "0.9%"
+label = "critical-path time in Docker"
+detail = "Docker was the #1 PR bottleneck in 0 of 50 audited repositories"
+
+[strategy_matrix]
+filename = "article-cutline-matrix.png"
+width = 1120
+height = 664
+title = "The cutline matrix tradeoff: PR wait vs. runner compute"
+subtitle_template = "Exact 4-mode empirical matrix across {total_prs} locked PRs ({repos_count} repos) · Amdahl model anchored to live GHA p75 durations"
+
+[languages_chart]
+filename = "article-languages.png"
+width = 1120
+height = 624
+title = "Consistent gains across all four languages and polyglot"
+subtitle_template = "{total_prs} locked PRs across {repos_count} open-source repositories · 0 errors · {coedited_recall_pct}% co-edited recall"
+
+[[language_groups]]
+name = "Rust"
+repos = ["ruff", "uv", "ripgrep", "tokio", "serde", "clap", "rayon", "bat", "nushell", "meilisearch", "qdrant", "alacritty"]
+
+[[language_groups]]
+name = "Python"
+repos = ["pydantic", "fastapi", "pytest", "httpx", "flask", "click", "rich", "textual", "urllib3", "prefect", "pydantic-ai", "black"]
+
+[[language_groups]]
+name = "TypeScript / JS"
+repos = ["vitest", "vite", "zod", "trpc", "hono", "nest", "fastify", "vue-core", "astro", "prettier", "svelte", "react-router"]
+
+[[language_groups]]
+name = "Go"
+repos = ["argo-cd", "gh-cli", "prometheus", "caddy", "traefik", "hugo", "tailscale", "nats-server", "etcd", "gin"]
+
+[[language_groups]]
+name = "Polyglot"
+repos = ["immich", "lancedb", "firecrawl", "polars"]

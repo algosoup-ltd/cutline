@@ -139,6 +139,7 @@ Zero missed regressions outranks maximum speedup:
 just verify    # fmt --check + clippy -D warnings + workspace tests + arch DAG check
 just build     # optimized release binary (target/release/cutline)
 just benchmark benchmarks/configs/smoke.toml
+just charts    # regenerate benchmark visuals from any saved JSON snapshot
 ```
 
 ## License
