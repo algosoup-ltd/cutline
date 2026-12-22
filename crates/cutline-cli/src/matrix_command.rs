@@ -226,7 +226,7 @@ fn resolve_pr_specs(repo_root: &Path, args: &MatrixArgs) -> Result<Vec<PrSpec>, 
         for entry in entries {
             let label = entry
                 .label
-                .unwrap_or_else(|| format!("{}..{}", &entry.base, &entry.head));
+                .unwrap_or_else(|| format!("{}..{}", entry.base, entry.head));
             specs.push(PrSpec {
                 base_rev: entry.base,
                 head_rev: entry.head,

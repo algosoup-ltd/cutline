@@ -1,0 +1,295 @@
+# 50-repository x 20-PR (1,000 real PRs) Cutline benchmark suite.
+# Balanced across all 4 adapted languages (12 Rust, 12 Python, 12 TypeScript/JS, 10 Go)
+# plus 4 multi-language polyglot monorepos.
+# `baseline_wall_seconds` values are p75 completed GitHub Actions `pull_request` workflow
+# durations sampled from live GitHub API on 2026-12-22.
+#
+# Reproducible workflow:
+#   just benchmark-lock benchmarks/configs/scale-50x20.toml
+#   just benchmark benchmarks/configs/scale-50x20.toml
+
+[suite]
+name = "scale-50x20-v1"
+description = "50-repository x 20-PR (1,000 PRs) polyglot benchmark across Rust, Python, TypeScript/JS, and Go with live GHA wall-clock baselines"
+lockfile = "benchmarks/locks/scale-50x20-v1.lock.json"
+
+[defaults]
+prs_per_repo = 20
+mode = "replay"
+modules = ["tia", "shard"]
+shards = "auto"
+target_seconds = 180
+boot_seconds = 45
+boulder_ratio = 1.25
+max_parallel_repos = 6
+max_runs = 200
+
+# ============================================================================
+# Rust (12 repositories)
+# ============================================================================
+
+[[repos]]
+id = "ruff"
+github = "astral-sh/ruff"
+baseline_wall_seconds = 281
+
+[[repos]]
+id = "uv"
+github = "astral-sh/uv"
+baseline_wall_seconds = 1130
+
+[[repos]]
+id = "ripgrep"
+github = "BurntSushi/ripgrep"
+baseline_wall_seconds = 428
+
+[[repos]]
+id = "tokio"
+github = "tokio-rs/tokio"
+baseline_wall_seconds = 2099
+
+[[repos]]
+id = "serde"
+github = "serde-rs/serde"
+baseline_wall_seconds = 129
+
+[[repos]]
+id = "clap"
+github = "clap-rs/clap"
+baseline_wall_seconds = 161
+
+[[repos]]
+id = "rayon"
+github = "rayon-rs/rayon"
+baseline_wall_seconds = 90
+
+[[repos]]
+id = "bat"
+github = "sharkdp/bat"
+baseline_wall_seconds = 470
+
+[[repos]]
+id = "nushell"
+github = "nushell/nushell"
+baseline_wall_seconds = 531
+
+[[repos]]
+id = "meilisearch"
+github = "meilisearch/meilisearch"
+baseline_wall_seconds = 2282
+
+[[repos]]
+id = "qdrant"
+github = "qdrant/qdrant"
+baseline_wall_seconds = 545
+
+[[repos]]
+id = "alacritty"
+github = "alacritty/alacritty"
+baseline_wall_seconds = 253
+
+# ============================================================================
+# Python (12 repositories)
+# ============================================================================
+
+[[repos]]
+id = "pydantic"
+github = "pydantic/pydantic"
+baseline_wall_seconds = 574
+
+[[repos]]
+id = "fastapi"
+github = "fastapi/fastapi"
+baseline_wall_seconds = 161
+
+[[repos]]
+id = "pytest"
+github = "pytest-dev/pytest"
+baseline_wall_seconds = 1797
+
+[[repos]]
+id = "httpx"
+github = "encode/httpx"
+baseline_wall_seconds = 70
+
+[[repos]]
+id = "flask"
+github = "pallets/flask"
+baseline_wall_seconds = 25
+
+[[repos]]
+id = "click"
+github = "pallets/click"
+baseline_wall_seconds = 40
+
+[[repos]]
+id = "rich"
+github = "Textualize/rich"
+baseline_wall_seconds = 238
+
+[[repos]]
+id = "textual"
+github = "Textualize/textual"
+baseline_wall_seconds = 645
+
+[[repos]]
+id = "urllib3"
+github = "urllib3/urllib3"
+baseline_wall_seconds = 381
+
+[[repos]]
+id = "prefect"
+github = "PrefectHQ/prefect"
+baseline_wall_seconds = 217
+
+[[repos]]
+id = "pydantic-ai"
+github = "pydantic/pydantic-ai"
+baseline_wall_seconds = 43
+
+[[repos]]
+id = "black"
+github = "psf/black"
+baseline_wall_seconds = 227
+
+# ============================================================================
+# TypeScript / JavaScript (12 repositories)
+# ============================================================================
+
+[[repos]]
+id = "vitest"
+github = "vitest-dev/vitest"
+baseline_wall_seconds = 88
+
+[[repos]]
+id = "vite"
+github = "vitejs/vite"
+baseline_wall_seconds = 41
+
+[[repos]]
+id = "zod"
+github = "colinhacks/zod"
+baseline_wall_seconds = 196
+
+[[repos]]
+id = "trpc"
+github = "trpc/trpc"
+baseline_wall_seconds = 83
+
+[[repos]]
+id = "hono"
+github = "honojs/hono"
+baseline_wall_seconds = 89
+
+[[repos]]
+id = "nest"
+github = "nestjs/nest"
+baseline_wall_seconds = 110
+
+[[repos]]
+id = "fastify"
+github = "fastify/fastify"
+baseline_wall_seconds = 178
+
+[[repos]]
+id = "vue-core"
+github = "vuejs/core"
+baseline_wall_seconds = 60
+
+[[repos]]
+id = "astro"
+github = "withastro/astro"
+baseline_wall_seconds = 1011
+
+[[repos]]
+id = "prettier"
+github = "prettier/prettier"
+baseline_wall_seconds = 429
+
+[[repos]]
+id = "svelte"
+github = "sveltejs/svelte"
+baseline_wall_seconds = 261
+
+[[repos]]
+id = "react-router"
+github = "remix-run/react-router"
+baseline_wall_seconds = 171
+
+# ============================================================================
+# Go (10 repositories)
+# ============================================================================
+
+[[repos]]
+id = "argo-cd"
+github = "argoproj/argo-cd"
+baseline_wall_seconds = 793
+
+[[repos]]
+id = "gh-cli"
+github = "cli/cli"
+baseline_wall_seconds = 411
+
+[[repos]]
+id = "prometheus"
+github = "prometheus/prometheus"
+baseline_wall_seconds = 736
+
+[[repos]]
+id = "caddy"
+github = "caddyserver/caddy"
+baseline_wall_seconds = 221
+
+[[repos]]
+id = "traefik"
+github = "traefik/traefik"
+baseline_wall_seconds = 920
+
+[[repos]]
+id = "hugo"
+github = "gohugoio/hugo"
+baseline_wall_seconds = 3742
+
+[[repos]]
+id = "tailscale"
+github = "tailscale/tailscale"
+baseline_wall_seconds = 1206
+
+[[repos]]
+id = "nats-server"
+github = "nats-io/nats-server"
+baseline_wall_seconds = 599
+
+[[repos]]
+id = "etcd"
+github = "etcd-io/etcd"
+baseline_wall_seconds = 170
+
+[[repos]]
+id = "gin"
+github = "gin-gonic/gin"
+baseline_wall_seconds = 189
+
+# ============================================================================
+# Polyglot Monorepos (4 repositories)
+# ============================================================================
+
+[[repos]]
+id = "immich"
+github = "immich-app/immich"
+baseline_wall_seconds = 462
+
+[[repos]]
+id = "lancedb"
+github = "lancedb/lancedb"
+baseline_wall_seconds = 734
+
+[[repos]]
+id = "firecrawl"
+github = "firecrawl/firecrawl"
+baseline_wall_seconds = 227
+
+[[repos]]
+id = "polars"
+github = "pola-rs/polars"
+baseline_wall_seconds = 152

@@ -78,6 +78,8 @@ pub struct SelectionPlan {
     pub fallback_reasons: Vec<FallbackReason>,
     pub fallback_packages: Vec<PackageId>,
     pub changed_files: Vec<RepoRelPath>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub no_op_files: Vec<RepoRelPath>,
     pub changed_symbols: Vec<SymbolId>,
     pub selected_tests: Vec<TestUnit>,
     pub total_discovered_tests: usize,

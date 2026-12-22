@@ -21,33 +21,37 @@ pub fn build_js_test_commands(
         .map(String::as_str)
         .unwrap_or("pnpm");
 
-    let mut base_args: Vec<String> = match pkg_manager {
-        "pnpm" => vec!["exec".to_owned()],
-        "yarn" => Vec::new(),
-        _ => vec!["exec".to_owned(), "--".to_owned()],
-    };
-
-    if workspace.runner == "vitest" {
-        base_args.push("vitest".to_owned());
-        base_args.push("run".to_owned());
-        if let Some(cfg) = workspace.metadata.get("runner_config") {
-            base_args.push("--config".to_owned());
-            base_args.push(cfg.clone());
-        }
+    let (program, base_args): (String, Vec<String>) = if workspace.runner == "node-test" {
+        ("node".to_owned(), vec!["--test".to_owned()])
     } else {
-        base_args.push("jest".to_owned());
-        if let Some(cfg) = workspace.metadata.get("runner_config") {
-            base_args.push("--config".to_owned());
-            base_args.push(cfg.clone());
+        let mut args: Vec<String> = match pkg_manager {
+            "pnpm" => vec!["exec".to_owned()],
+            "yarn" => Vec::new(),
+            _ => vec!["exec".to_owned(), "--".to_owned()],
+        };
+        if workspace.runner == "vitest" {
+            args.push("vitest".to_owned());
+            args.push("run".to_owned());
+            if let Some(cfg) = workspace.metadata.get("runner_config") {
+                args.push("--config".to_owned());
+                args.push(cfg.clone());
+            }
+        } else {
+            args.push("jest".to_owned());
+            if let Some(cfg) = workspace.metadata.get("runner_config") {
+                args.push("--config".to_owned());
+                args.push(cfg.clone());
+            }
         }
-    }
+        (pkg_manager.to_owned(), args)
+    };
 
     if options.run_all {
         return Ok(vec![ExecSpec {
             adapter_id: "ts".to_owned(),
             package_id: workspace.package_id.clone(),
             working_dir: workspace.workspace_root.clone(),
-            program: pkg_manager.to_owned(),
+            program,
             args: base_args,
             env: BTreeMap::new(),
             selected_test_count: all_workspace_tests.len(),
@@ -114,7 +118,7 @@ pub fn build_js_test_commands(
                 adapter_id: "ts".to_owned(),
                 package_id: workspace.package_id.clone(),
                 working_dir: workspace.workspace_root.clone(),
-                program: pkg_manager.to_owned(),
+                program: program.clone(),
                 args: base_args.clone(),
                 env: BTreeMap::new(),
                 selected_test_count: normal_test_count,
@@ -129,7 +133,7 @@ pub fn build_js_test_commands(
                     adapter_id: "ts".to_owned(),
                     package_id: workspace.package_id.clone(),
                     working_dir: workspace.workspace_root.clone(),
-                    program: pkg_manager.to_owned(),
+                    program: program.clone(),
                     args,
                     env: BTreeMap::new(),
                     selected_test_count: normal_test_count,
@@ -139,8 +143,8 @@ pub fn build_js_test_commands(
         }
     }
 
-    // Emit exact `-t` regex commands for each split boulder file, chunked under `max_cli_arg_bytes`.
-    // Matches both Jest/Vitest <5 (`describe test`) and Vitest v5 (`describe > test`) separators.
+    // Emit exact `-t` (Vitest/Jest) or `--test-name-pattern` (node --test) regex commands for each
+    // split boulder file, chunked under `max_cli_arg_bytes`.
     for (rel_file, mut tokens) in split_by_file {
         tokens.sort();
         tokens.dedup();
@@ -149,18 +153,29 @@ pub fn build_js_test_commands(
             .max_cli_arg_bytes
             .saturating_sub(rel_file.len() + 64)
             .max(256);
+        let filter_flag = if workspace.runner == "node-test" {
+            "--test-name-pattern"
+        } else {
+            "-t"
+        };
         for chunk in chunk_strings(&escaped, budget) {
             let count = chunk.len();
             let pattern = format!("^({})$", chunk.join("|"));
             let mut args = base_args.clone();
-            args.push(rel_file.clone());
-            args.push("-t".to_owned());
-            args.push(pattern);
+            if workspace.runner == "node-test" {
+                args.push(filter_flag.to_owned());
+                args.push(pattern);
+                args.push(rel_file.clone());
+            } else {
+                args.push(rel_file.clone());
+                args.push(filter_flag.to_owned());
+                args.push(pattern);
+            }
             specs.push(ExecSpec {
                 adapter_id: "ts".to_owned(),
                 package_id: workspace.package_id.clone(),
                 working_dir: workspace.workspace_root.clone(),
-                program: pkg_manager.to_owned(),
+                program: program.clone(),
                 args,
                 env: BTreeMap::new(),
                 selected_test_count: count,

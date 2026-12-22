@@ -113,8 +113,8 @@ def ensure_repo_checkout(repo_cfg: dict[str, Any], needed_prs: int) -> Path:
     expected_url = f"https://github.com/{github_slug}.git"
 
     if not (dest / ".git").exists():
-        print(f"[bench] cloning {github_slug} (depth={depth}) -> {dest}", file=sys.stderr)
-        run_cmd(["git", "clone", "--depth", str(depth), expected_url, str(dest)])
+        print(f"[bench] cloning {github_slug} (depth={depth}) -> {dest}", file=sys.stderr, flush=True)
+        run_cmd(["git", "clone", "--depth", str(depth), "--no-tags", expected_url, str(dest)])
     else:
         remote_res = run_cmd(["git", "remote", "get-url", "origin"], cwd=dest, check=False)
         actual_url = remote_res.stdout.strip()
@@ -185,7 +185,8 @@ def cmd_lock(args: argparse.Namespace) -> int:
     lock_path = REPO_ROOT / lock_rel
 
     locked_repos: dict[str, list[dict[str, str]]] = {}
-    for repo_cfg in cfg["repos"]:
+
+    def lock_one(repo_cfg: dict[str, Any]) -> tuple[str, list[dict[str, str]]]:
         repo_id = repo_cfg["id"]
         prs = int(repo_cfg.get("prs", defaults.get("prs_per_repo", 10)))
         repo_dir = ensure_repo_checkout(repo_cfg, prs)
@@ -205,14 +206,29 @@ def cmd_lock(args: argparse.Namespace) -> int:
                         "label": c.get("label", f"{base_sha[:8]}..{head_sha[:8]}"),
                     }
                 )
-            locked_repos[repo_id] = resolved_explicit
-            continue
+            return repo_id, resolved_explicit
 
         commits = resolve_recent_commits(repo_dir, prs)
         if not commits:
             raise RuntimeError(f"failed resolving commits for {repo_id}")
-        locked_repos[repo_id] = commits
-        print(f"[bench lock] {repo_id}: locked {len(commits)} commits", file=sys.stderr)
+        return repo_id, commits
+
+    clone_workers = min(6, max(1, len(cfg["repos"])))
+    done_count = 0
+    total_repos = len(cfg["repos"])
+    with concurrent.futures.ThreadPoolExecutor(max_workers=clone_workers) as pool:
+        futures = {pool.submit(lock_one, rc): rc["id"] for rc in cfg["repos"]}
+        for fut in concurrent.futures.as_completed(futures):
+            repo_id, commits = fut.result()
+            locked_repos[repo_id] = commits
+            done_count += 1
+            print(
+                f"[bench lock {done_count}/{total_repos}] {repo_id}: locked {len(commits)} commits",
+                file=sys.stderr,
+                flush=True,
+            )
+    # Preserve config ordering deterministically in lockfile.
+    locked_repos = {rc["id"]: locked_repos[rc["id"]] for rc in cfg["repos"]}
 
     lock_doc = {
         "schema_version": SCHEMA_VERSION,
@@ -658,11 +674,22 @@ def cmd_run(args: argparse.Namespace) -> int:
     repo_cfgs = cfg["repos"]
     results_map: dict[str, dict[str, Any]] = {}
 
-    # Pre-clone/ensure repos sequentially to avoid git output interleaving, then run `cutline matrix` in parallel.
-    for repo_cfg in repo_cfgs:
-        prs = int(repo_cfg.get("prs", defaults.get("prs_per_repo", 10)))
-        ensure_repo_checkout(repo_cfg, prs)
+    # Pre-clone/ensure repos in parallel (capped at 6 workers), then run `cutline matrix` in parallel.
+    clone_workers = min(6, max(1, len(repo_cfgs)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=clone_workers) as clone_pool:
+        clone_futs = [
+            clone_pool.submit(
+                ensure_repo_checkout,
+                rc,
+                int(rc.get("prs", defaults.get("prs_per_repo", 10))),
+            )
+            for rc in repo_cfgs
+        ]
+        for fut in concurrent.futures.as_completed(clone_futs):
+            fut.result()
 
+    total_repos = len(repo_cfgs)
+    completed = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = {
             pool.submit(
@@ -677,7 +704,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         }
         for fut in concurrent.futures.as_completed(futures):
             rid = futures[fut]
-            results_map[rid] = fut.result()
+            res = fut.result()
+            results_map[rid] = res
+            completed += 1
+            print(
+                f"[bench run {completed}/{total_repos}] {rid} ({res['prs_requested']} PRs, "
+                f"{res['invocation_duration_ms']/1000:.1f}s)",
+                file=sys.stderr,
+                flush=True,
+            )
 
     # Preserve config ordering deterministically in output JSON.
     ordered_results = [results_map[rc["id"]] for rc in repo_cfgs]

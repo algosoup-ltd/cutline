@@ -41,3 +41,6 @@ benchmark-lock config="benchmarks/configs/smoke.toml":
 
 benchmark-diff old new:
     python3 benchmarks/runner.py diff "{{old}}" "{{new}}"
+
+charts snapshot="benchmarks/results/baselines/scale-50x20-v1-summary.json" config="benchmarks/configs/charts.toml" out_dir="assets" suite="readme":
+    python3 benchmarks/render_charts.py --snapshot "{{snapshot}}" --config "{{config}}" --out-dir "{{out_dir}}" --suite "{{suite}}"

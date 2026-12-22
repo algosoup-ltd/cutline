@@ -1,117 +1,147 @@
 # Cutline
 
-**Drop-in, language-agnostic GitHub Actions CI accelerator** built by [Algosoup](https://www.algosoup.ai).
+[![CI](https://github.com/algosoup-ltd/cutline/actions/workflows/ci.yml/badge.svg)](https://github.com/algosoup-ltd/cutline/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-Cutline is a single-binary Rust CLI (`cutline`) and thin GitHub Action that cuts pull-request CI time **inside standard GitHub Actions** with zero external servers, zero hosted SaaS billing, and zero build-system rewrites. Every capability ships as an **independently toggleable, language-agnostic module** backed by thin pluggable language adapters and cached repository state in `actions/cache`.
+**Drop-in GitHub Actions test acceleration in a single Rust binary.** Cutline runs symbol-level Test Impact Analysis and timing-aware Amdahl sharding directly inside your existing GitHub Actions workflows, with zero external servers, zero hosted SaaS control planes, and zero build-system rewrites.
 
-> **Status:** Phase 1B MVP implemented and empirically verified on `feat/poc-tia-engine` (PR `#12`): `cutline tia`, standalone `cutline shard`, `cutline timings ingest`, all 4 core adapters (`rust`, `ts`, `python`, `go` + `generic`), drop-in `action.yml` (verified live on GitHub Actions `ubuntu-latest`), 50-PR 5-repo polyglot replay, and live multi-minute execution across Go (`argoproj/argo-cd`), Python (`pydantic/pydantic`), TypeScript (`immich-app/immich`), and Rust (`cutline`).
+Built by [Algosoup](https://www.algosoup.ai) and licensed under Apache 2.0.
 
----
-
-## Why Cutline Exists
-
-An empirical audit of **50 live open-source GitHub Actions PR pipelines** across 15 primary languages (`1,891` active jobs, `171.13` runner-hours, `99.4%` step coverage, median PR wall-clock `15.4m`, p90 `55.4m`) showed where PR CI time actually goes:
-
-| Macro Bucket | Total Compute | Critical-Path Bottleneck Jobs | `#1` Bottleneck Wins |
-|---|---:|---:|---:|
-| **Test Execution** (Unit, Integration/DB, Browser E2E, Bundled) | `63.0%` | `68.3%` | `35/50` (`70%`) |
-| **Compile & Build** | `15.9%` | `17.9%` | `8/50` (`16%`) |
-| **CI & Env Overhead** (Setup, Deps, Cache, Docker, Git, Lifecycle) | `15.9%` | `9.8%` | `1/50` (`2%`) |
-| **Lint, Typecheck, Benchmarks & Docs** | `5.2%` | `4.0%` | `6/50` (`12%`) |
-
-Three structural gaps drive almost all avoidable PR wait time:
-
-1. **`45/50` (`90%`) run zero Test Impact Analysis.** Changing one helper function re-runs the entire test suite across every language and package in the repository (`27/50` rely only on coarse YAML `paths:` filters).
-2. **`16/50` (`32%`) suffer `3.4×–20.8×` matrix and shard straggler skew.** Static test splits leave one slow runner burning wall-clock time while sibling runners sit idle (`bevy` `20.8×`, `deno` `16.5×`, `kafka` `15.5×`, `symfony` `11.1×`, `duckdb` `9.7×`, `valkey` `7.9×`, `docker/compose` `7.5×`).
-3. **Existing solutions either require paid infrastructure or lock you into one stack.** Drop-in faster runners (Blacksmith, Depot, Namespace) are a capital-heavy hardware race (`8/50` already use them), while hosted test intelligence (Launchable, Trunk, Knapsack Pro, Buildkite Test Engine) requires external SaaS control planes. Docker setup/ops, often assumed to be the culprit, accounts for only `0.9%` of critical-path time (`0/50` `#1` bottlenecks).
-
-Cutline targets the highest-leverage open gap: **zero-server, language-agnostic CI acceleration that drops straight into existing GitHub Actions workflows** and proves every speedup empirically without missing real failures.
+![Cutline 50-repo 1,000-PR benchmark](assets/benchmark-50x20.png)
 
 ---
 
-## Architecture & Modularity Contract
+## Quick Start
 
-Cutline enforces a hard separation between **language-agnostic acceleration modules** and **thin per-language adapters**. Every module must compile, test, and run **completely on its own** without requiring any other module to be enabled.
+### 1. Drop into GitHub Actions
 
-```text
-Cutline (Rust binary `cutline` + GitHub Action · zero external server · state in actions/cache)
-├─ Modules (100% language-agnostic, independently toggleable)
-│  ├─ cutline tia        Symbol/file-level Test Impact Analysis (Tree-sitter + fail-closed fallback)
-│  ├─ cutline shard      Timing-aware LPT bin-packer + dynamic shard-count scaling
-│  ├─ cutline filter     Fail-first test ordering & flake guard
-│  ├─ cutline matrix     Empirical 2^k module ablation harness (baseline vs combos on real PRs)
-│  └─ cutline optimise   Telemetry-driven selector predicting the winning combo without 2^k runs
-├─ Language Adapters (thin plug-ins: discover · graph · run subset · parse timings)
-│  ├─ Phase 1 Core       Rust (cargo/nextest) · Python (pytest) · TS/JS (vitest/jest/playwright) · Go (go test)
-│  └─ Phase 2+           C/C++ · Java/Kotlin · Dart/Flutter · Ruby · PHP · custom adapter interface
-└─ Code-First Documentation
-   ├─ docs/              In-repo Markdown guides (versioned in PRs, published via GHA on push to main)
-   ├─ llms.txt           Single-fetch agent integration spec generated from Rust clap/schemars
-   └─ CI doc-drift gate  Fails PRs if CLI flags or config schemas diverge from generated docs / llms.txt
+Add Cutline as a planning job in `.github/workflows/ci.yml`. Enable `tia`, `shard`, or `tia+shard` independently; state lives in `actions/cache` (~1.4 MiB median) and reports write to `$GITHUB_STEP_SUMMARY`.
+
+```yaml
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.cutline.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: cutline
+        uses: algosoup-ltd/cutline@v0.1.0
+        with:
+          mode: tia+shard
+          shards: auto
 ```
 
-```mermaid
-flowchart LR
-    PR["PR Git Diff (base..head)"] --> PLAN["plan Job (~5s): cutline binary + actions/cache state"]
-    PLAN --> MOD["Enabled Standalone Module(s): tia | shard | filter"]
-    MOD --> ADAP["Language Adapter(s): Rust · Python · TS/JS · Go"]
-    ADAP --> RUN["Downstream GHA Job(s) / Dynamic Matrix"]
-    RUN --> SUM["$GITHUB_STEP_SUMMARY + Updated Timing/Graph State"]
+### 2. Measure savings on your own repo first (zero CI edits)
+
+Before changing a line of CI, run `cutline matrix` locally across your last 10 commits to measure exact test selection, fallback rate, recall, and projected wall-clock impact:
+
+```bash
+cargo install --git https://github.com/algosoup-ltd/cutline cutline-cli
+cutline matrix --repo . --latest 10 --mode replay
 ```
 
-### Non-Negotiable Design Laws
-
-1. **Standalone modularity:** Enabling `cutline tia` never requires `cutline shard`; enabling `cutline shard` never requires `cutline tia`; enabling `cutline filter` works on full or narrowed suites. Every module owns a clean JSON stdin/stdout seam so modules compose without hard coupling.
-2. **Language-agnostic modules, thin adapters:** Graph traversal, blast-radius computation, LPT bin-packing, flake scoring, and ablation reporting live exclusively in core modules. Language-specific parsing, test discovery, subset execution flags, and timing formats live strictly behind a narrow `LanguageAdapter` trait.
-3. **Symbol-level precision with fail-closed safety:** Editing `square()` must not re-run `test_sqrt()` even inside the same file. Whenever a PR touches lockfiles, build/CI configs, database migrations, shared FFI/IDL schemas, or unresolvable dynamic boundaries, Cutline fails closed to a safe broader scope or full suite — **zero missed regressions is a harder invariant than maximum speedup**.
-4. **Zero external server, zero PR-comment spam:** Authoritative graph and timing state lives in `actions/cache` (updated on default-branch pushes, read with PR deltas on pull requests; target `< 5 MB`). Summaries write to GitHub's native `$GITHUB_STEP_SUMMARY` tab by default rather than posting noisy PR comments.
-5. **No invasive build-system rewrites:** Users keep `cargo test`, `pytest`, `vitest`, `go test`, and their existing `.github/workflows/*.yml` structure. Adoption is a drop-in step/job, not a migration to Bazel, Buck2, or a custom build tool.
-6. **Code-first docs & exact technical naming:** Subcommands keep standard engineering terms (`tia`, `shard`, `filter`, `matrix`, `optimise`) paired with in-repo `docs/` and a machine-generated root `llms.txt` checked in CI against Rust `clap`/`schemars` definitions so humans and coding agents never hallucinate flags.
+Want ground-truth execution? Pass `--mode exec` to run `baseline`, `tia`, `shard`, and `tia+shard` in isolated detached git worktrees (`cutline matrix` automatically disqualifies any module combination that misses a real failing PR).
 
 ---
 
-## Target CLI Surface
+## Empirical Benchmarks
 
-| Command | Standalone Purpose | Status |
-|---|---|---|
-| `cutline tia` | Compute symbol/file blast radius for `merge-base..head` and emit/run the minimal safe affected test set | Implemented & Verified (Phase 1B MVP) |
-| `cutline shard` | Partition a test set across `N` (or `auto`) parallel runners using historical EWMA timings via LPT bin-packing | Implemented & Verified (Phase 1B MVP) |
-| `cutline timings ingest` | Ingest JUnit XML, CTRF JSON, or `go test -json` reports into `.cutline/timings.bin.zst` | Implemented & Verified (Phase 1B MVP) |
-| `cutline matrix` | Run `2^k` empirical ablations (`baseline`, `tia`, `shard`, `tia + shard`) on historical PRs to measure recall & speedup | Planned (Phase 2) |
-| `cutline filter` | Reorder tests fail-first by historical failure rate/recency/duration and guard known flakes | Planned (Phase 3) |
-| `cutline optimise` | Inspect repo telemetry (skew, test share, language mix, diff radius) to auto-enable the winning module subset | Planned (Phase 3) |
-
----
-
-## Empirical Validation Results (Phase 1 MVP)
-
-Cutline's MVP was validated across **all 5 committed polyglot repositories** (`benchmarks/mvp_replay.py --tier2-5repo`, 10 real recent commits per repo with zero cherry-picking) plus live end-to-end execution across Go, Python, TypeScript, and Rust:
+We separate **live test execution** (actual runner wall-clock time and bug recall) from our **50-repository × 20-PR replay corpus** (`1,000` real consecutive commits, pinned in git for strict version-over-version diffs).
 
 ### Live End-to-End Execution (`--exec` & `cutline shard`)
 
-| Language | Live Target | Baseline | Cutline TIA / Shard | Speedup / Balance | 0-Test-File Bug Recall |
+Every run executed the repository's real test runner on passing and zero-test-file regression commits:
+
+| Language | Repository & Target | Baseline | Cutline (`tia` / `shard`) | Measured Speedup | Failure Recall |
 |---|---|---:|---:|---:|---:|
-| **Go** | `argoproj/argo-cd` (`223` packages, `11,911` runtime tests, `2dafec84b0`) | `319.6 s` (`5.33m`) | `50.5 s` passing / `44.8 s` bug regression (`339 ms` warm) | **`6.33×` / `7.13×`** (`-84.2%` / `-86.0%`) | **`100%`** |
-| **Python** | `pydantic/pydantic` (`10,108` runtime tests, `4cf5bb6cd8`) | `10.16 s` | `2.03 s` (`283 ms` warm, `90.3%` AST reduction) | **`5.00×`** (`-80.0%`) | **`100%`** |
-| **TS/JS** | `immich-app/immich` `web:unit` (`#34168` localised · `#34127` broad 4-shard LPT) | `21.36 s` (`#34168`) · `138.4 s` naive 4-shard max (`#34127`) | `2.55 s` (`#34168`) · `57.2 s` LPT 4-shard max (`1.00×` pred / `1.07×` live skew) | **`8.37×`** (`#34168`) · **`2.42×`** vs naive split (`#34127`) | **`100%`** |
-| **Rust** | `cutline` workspace self-dogfood (`timing_report.rs`) | `22` tests | `2/22` tests (`119 ms` warm) | `-90.9%` tests | **`100%`** |
+| **Go** | `argoproj/argo-cd` (`223` packages, `11,911` tests) | `319.6 s` (`5.33m`) | `50.5 s` pass · `44.8 s` regression (`339 ms` warm) | **`6.33×` / `7.13×`** | **`100%`** |
+| **Python** | `pydantic/pydantic` (`10,108` tests) | `10.16 s` | `2.03 s` (`283 ms` warm, `90.3%` AST reduction) | **`5.00×`** | **`100%`** |
+| **TypeScript** | `immich-app/immich` (`web:unit` localized · broad 4-shard LPT) | `21.36 s` · `138.4 s` naive 4-shard | `2.55 s` · `57.2 s` LPT 4-shard (`1.07×` live skew) | **`8.37×`** · **`2.42×`** vs naive split | **`100%`** |
+| **Rust** | `algosoup-ltd/cutline` (`--mode exec` worktree ablation) | `43` tests | `2/22` localized (`119 ms` warm) | **`-90.9%`** tests | **`100%`** |
 
-### 50-PR Polyglot Replay (`benchmarks/mvp_replay.py --tier2-5repo`)
+### 50 Repositories × 20 Consecutive PRs (`1,000` Real PRs)
 
-| Repository | Languages | Discovered Tests | Selected / Fallback | Avg Reduction (Selected / All PRs) | Warm Analysis | Cache Size |
-|---|---|---:|---:|---:|---:|---:|
-| `lancedb/lancedb` | Rust, Python, TypeScript | `8,975` | `8/10` (`20%` fallback) | `99.5%` / `79.6%` | `233 ms` | `4.69 MiB` |
-| `firecrawl/firecrawl` | TS, Python, Rust, Java, PHP | `3,133` | `8/10` (`20%` fallback) | `86.7%` / `76.7%` | `314 ms` | `1.27 MiB` |
-| `argoproj/argo-cd` | Go, TypeScript, Lua | `5,076` | `5/10` (`50%` fallback) | `96.2%` / `50.6%` | `323 ms` | `4.39 MiB` |
-| `immich-app/immich` | TS, Svelte, Dart, Python, Rust | `3,538` | `5/10` (`50%` fallback) | `84.8%` / `42.4%` | `205 ms` | `1.87 MiB` |
-| `apache/arrow` | C++, Python, Ruby, R, C | `2,644` | `2/10` (`80%` fallback — C++/R unadapted) | `100.0%` / `20.0%` | `171 ms` | `938.7 KiB` |
+Tested against the **20 most recent consecutive non-merge commits** on `main` across 50 active open-source repositories (`0` cherry-picking, `0` errors). Test reduction, fallback rates, cache hit rate, analysis latency, and co-edited test recall are **directly measured** on all `1,000` real git diffs; PR wait times are **Amdahl-projected** from each repository's live GitHub Actions `p75` pull-request workflow duration (`45s` fixed runner boot).
+
+- **Directly measured (`1,000` PRs):** **`50.8%`** average test reduction across all PRs (**`76.8%`** on selected non-fallback PRs) · `26.6%` full fallback · `13.0%` package fallback · **`99.7%`** co-edited test recall (`47/50` repos certified 100% safe) · **`76.1%`** incremental cache hit rate · **`812 ms`** median warm analysis · **`1.38 MiB`** median zstd cache · **`1.01×`** avg LPT shard skew (`29` automatic boulder splits)
+- **Projected GHA wall-clock (`1,000` PRs, `145.2` baseline hours):**
+  - `tia` alone (zero extra runners): `145.2h → 98.5h` (**`-32.1%` wait time and `-32.1%` runner compute**)
+  - `shard` alone: `145.2h → 59.4h` (`-59.1%` wait time, `436.4h` total runner compute)
+  - `tia + shard` (safe winner on `44/50` repos): `145.2h → 53.4h` (**`-63.2%` wait time**, **`91.7 hours` saved**, using **`36.1%` less compute** than sharding alone)
+
+| Language Group | Repos / PRs | TIA Reduction (All / Selected) | Full / Pkg Fallback | Cache Hit | Projected Wait (`base → tia+shard`) |
+|---|---:|---:|---:|---:|---:|
+| **Rust** | `12` / `240` | `46.8% / 70.2%` | `32.9% / 13.3%` | `75.8%` | `2,800m → 1,018m` (`-63.7%`) |
+| **Python** | `12` / `240` | `59.0% / 76.0%` | `18.8% / 6.7%` | `77.1%` | `1,482m → 563m` (`-62.0%`) |
+| **TypeScript / JS** | `12` / `240` | `50.3% / 84.8%` | `24.2% / 21.2%` | `79.2%` | `907m → 358m` (`-60.5%`) |
+| **Go** | `10` / `200` | `46.1% / 71.7%` | `31.5% / 7.0%` | `72.5%` | `2,996m → 1,086m` (`-63.8%`) |
+| **Polyglot** (`immich`, `lancedb`, `firecrawl`, `polars`) | `4` / `80` | `51.6% / 90.7%` | `26.2% / 21.2%` | `73.8%` | `525m → 176m` (`-66.5%`) |
+
+> **Honest safety boundary:** On `3/50` repositories (`ripgrep`, `vite`, `react-router`), at least one PR modified a test outside static import reach; `cutline matrix` refused to certify static TIA on those repos and selected standalone sharding or baseline automatically. For HTTP/DI/browser E2E suites without static import edges, pair TIA with `cutline coverage ingest` (Gen 2 hybrid coverage).
+
+**Reproduce locally:** Every repository, baseline duration, and exact commit pair is pinned in [scale-50x20.toml](benchmarks/configs/scale-50x20.toml) and [scale-50x20-v1.lock.json](benchmarks/locks/scale-50x20-v1.lock.json) (summary metrics in [scale-50x20-v1-summary.json](benchmarks/results/baselines/scale-50x20-v1-summary.json)):
+
+```bash
+just benchmark benchmarks/configs/scale-50x20.toml
+just benchmark-diff <old-snapshot.json> <new-snapshot.json>
+```
 
 ---
 
-## Roadmap & Modular Issues
+## Modular CLI & Architecture
 
-Every major component is tracked as an independently implementable issue on this repository:
+Every Cutline module is **100% language-agnostic** and works completely standalone (zero requirement to combine modules). Language parsing, test discovery, and runner command construction live strictly behind a narrow `LanguageAdapter` trait enforced in CI by `just arch-check`.
 
-- **Phase 1 MVP (Landed on `main`, PR `#12`):** `#1` Core CLI & Adapter Contract · `#2` `cutline tia` (Gen 1) · `#3` Core Adapters (`Rust`, `Python`, `TS/JS`, `Go`) · `#4` 5-Repo Polyglot Replay Benchmark · `#5` Drop-In GitHub Action (`action.yml`) · `#6` `cutline shard` (Level 1 LPT & `--shards auto`)
-- **Phase 1.5 / 2 (High-ROI Next):** `#14` `cutline shard` Level 2 (automatic straggler splitting & boot-aware `--shards auto`) · `#13` `cutline tia` Gen 2 Hybrid Static + Dynamic Coverage · `#8` `cutline matrix` (`2² = 4` empirical proof table) · `#11` Code-First Docs, Generated `llms.txt` & CI Drift Gate · `#15` Public Launch Readiness (`crates.io`, GitHub Actions Marketplace, public `README.md`)
-- **Phase 3 (Expansion & Auto-Optimisation):** `#7` `cutline filter` · `#9` `cutline optimise` · `#10` Extended Language Adapters (`C/C++`, `Java/Kotlin`, `Dart/Flutter`, `Ruby`, `PHP`)
+| Command | Standalone Purpose | Status |
+|---|---|---|
+| `cutline tia` | Symbol/file-level Tree-sitter TIA with ancestor incremental cache, Gen 2 line coverage union, and fail-closed safety rules | Shipped (`v0.1.0`) |
+| `cutline shard` | EWMA timing-aware LPT bin-packing, Level 2 automatic single-file straggler splitting ("break the boulder"), and boot-aware `--shards auto` Amdahl solver | Shipped (`v0.1.0`) |
+| `cutline coverage ingest` | Ingest `coverage.py` JSON (`--show-contexts`), LCOV (`TN:`), Vitest/Istanbul per-test JSON, or Go `coverprofile` into the cached graph | Shipped (`v0.1.0`) |
+| `cutline timings ingest` | Ingest JUnit XML, CTRF JSON, or `go test -json` reports into `.cutline/timings.bin.zst` | Shipped (`v0.1.0`) |
+| `cutline matrix` | `2^k` empirical ablation harness (`baseline`, `tia`, `shard`, `tia+shard`) in `--mode replay` or isolated worktree `--mode exec` | Shipped (`v0.1.0`) |
+| `cutline filter` | Fail-first test ordering and flake quarantine (`#7`) | Planned |
+| `cutline optimise` | Telemetry-driven automatic module selector (`#9`) | Planned |
+
+```mermaid
+flowchart LR
+    DIFF["PR Diff (merge-base..head)"] --> CACHE["actions/cache Graph + Timings (~1.4 MiB)"]
+    CACHE --> MOD["Standalone Module(s): tia | shard | matrix"]
+    MOD --> ADAP["Thin Adapters: Rust · Python · TS/JS · Go"]
+    ADAP --> RUN["Native Runner Commands (cargo / pytest / vitest / jest / node --test / go test)"]
+    RUN --> SUM["$GITHUB_STEP_SUMMARY + Updated Cache"]
+```
+
+### Fail-Closed Safety Invariants
+
+Zero missed regressions outranks maximum speedup:
+
+- **Symbol-level isolation with safe widening:** Editing `square()` skips `test_sqrt()` even inside the same file, while comment/whitespace/type-only diffs are verified by AST hashing before skipping.
+- **Unconditional global fallbacks:** Editing `.github/workflows/`, `.github/actions/`, repo-root lockfiles (`Cargo.lock`, `pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`, `uv.lock`, `poetry.lock`, `go.sum`), database migrations, `cutline.toml`, or shallow clones fails closed to the full suite.
+- **Workspace-scoped boundaries:** Nested workspace lockfiles scope to their enclosing package unless that crate crosses an FFI (`pyo3`/`napi`/`wasm-bindgen`) or `proc-macro` boundary; Python `conftest.py` taints its directory subtree; Go `init()`/`TestMain` and Rust `build.rs` fail closed at package scope; unadapted directories fail closed safely.
+
+---
+
+## Supported Languages & Roadmap
+
+- **Supported today:** Rust (`cargo test`), Python (`pytest`), TypeScript / JavaScript (`vitest`, `jest`, `node --test`, `.svelte`), and Go (`go test`)
+- **Tracked next:**
+  - `#7` `cutline filter` — fail-first ordering and flake guard
+  - `#9` `cutline optimise` — telemetry-driven auto-selection
+  - `#10` Extended adapters — C/C++, Java/Kotlin, Dart/Flutter, Ruby, PHP
+  - `#11` Code-first `docs/` + machine-generated `llms.txt`
+
+## Development
+
+```bash
+just verify    # fmt --check + clippy -D warnings + workspace tests + arch DAG check
+just build     # optimized release binary (target/release/cutline)
+just benchmark benchmarks/configs/smoke.toml
+just charts    # regenerate benchmark visuals from any saved JSON snapshot
+```
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
