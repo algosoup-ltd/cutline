@@ -34,6 +34,7 @@ pub fn extract_go_fragment(
             symbol_refs: Vec::new(),
             safety_triggers,
             parse_degraded: false,
+            parse_error_in_imports: false,
         });
     }
 
@@ -59,11 +60,13 @@ pub fn extract_go_fragment(
             symbol_refs: Vec::new(),
             safety_triggers,
             parse_degraded: true,
+            parse_error_in_imports: true,
         });
     };
 
     let root = tree.root_node();
     let parse_degraded = root.has_error();
+    let parse_error_in_imports = parse_degraded && go_has_import_region_error(root);
 
     let mut ctx = GoExtractCtx {
         repo_root,
@@ -122,7 +125,21 @@ pub fn extract_go_fragment(
         symbol_refs: ctx.symbol_refs,
         safety_triggers,
         parse_degraded,
+        parse_error_in_imports,
     })
+}
+
+fn go_has_import_region_error(root: Node<'_>) -> bool {
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        if child.is_error() || child.is_missing() {
+            return true;
+        }
+        if matches!(child.kind(), "package_clause" | "import_declaration") && child.has_error() {
+            return true;
+        }
+    }
+    false
 }
 
 struct GoExtractCtx<'a> {

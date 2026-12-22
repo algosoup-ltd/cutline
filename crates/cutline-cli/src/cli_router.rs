@@ -13,16 +13,155 @@ pub struct CutlineCli {
 pub enum CutlineCommand {
     /// Compute symbol/file blast radius for `base..head` and select/run minimal safe tests.
     Tia(TiaArgs),
+    /// Compute transitive affected packages/files and job-gating outputs for build, lint, and typecheck.
+    Scope(ScopeArgs),
     /// Partition tests across parallel runners using historical EWMA timings (LPT bin-packing).
     Shard(ShardArgs),
     /// Ingest JUnit XML, CTRF JSON, or `go test -json` reports into `.cutline/timings.bin.zst`.
     Timings(TimingsArgs),
     /// Ingest dynamic per-test coverage reports into `.cutline/graph.bin.zst` (Gen 2 hybrid TIA).
     Coverage(CoverageArgs),
-    /// Run `2^k` empirical ablations (`baseline`, `tia`, `shard`, `tia+shard`) on real PRs.
+    /// Goal-driven two-layer CI optimiser (`--goal time|compute|safe`, per-PR `< 1ms` routing + repo calibration).
+    Optimise(OptimiseArgs),
+    /// Run empirical ablations (`--goals baseline,time` or `2^k` power set) on real PRs.
     Matrix(MatrixArgs),
-    /// Emit JSON schemas for Cutline's public contracts (`selection-plan`, `shard-plan`, `matrix-report`, `config`).
+    /// Emit JSON schemas for Cutline's public contracts (`selection-plan`, `scope-plan`, `shard-plan`, `optimise-plan`, `matrix-report`, `config`).
     Schema(SchemaArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct OptimiseArgs {
+    #[command(subcommand)]
+    pub subcommand: Option<OptimiseSubcommand>,
+
+    /// Optimisation goal: `time` (min PR wait), `compute` (min CI bill), or `safe` (zero skipped tests).
+    #[arg(long)]
+    pub goal: Option<String>,
+
+    /// Base git revision (e.g. `origin/main` or parent commit SHA; defaults to `HEAD~1`).
+    #[arg(long)]
+    pub base: Option<String>,
+
+    /// Head git revision (default: `HEAD`).
+    #[arg(long, default_value = "HEAD")]
+    pub head: String,
+
+    /// Path to target git repository (default: current directory).
+    #[arg(long, default_value = ".")]
+    pub repo: PathBuf,
+
+    /// Scope check target when `scope` activates: `all`, `build`, `lint`, or `typecheck`.
+    #[arg(long, default_value = "all")]
+    pub scope_target: String,
+
+    /// Restrict analysis/execution to a matching package or workspace prefix.
+    #[arg(long)]
+    pub package: Option<String>,
+
+    /// Executing workflow ref (`$GITHUB_WORKFLOW_REF` or `.github/workflows/ci.yml`).
+    #[arg(long)]
+    pub workflow_file: Option<String>,
+
+    /// Path to binary graph cache snapshot (default: `<repo>/.cutline/graph.bin.zst`).
+    #[arg(long)]
+    pub cache: Option<PathBuf>,
+
+    /// Disable reading or writing the binary graph cache snapshot.
+    #[arg(long)]
+    pub no_cache: bool,
+
+    /// Persist a refreshed graph snapshot after indexing.
+    #[arg(long)]
+    pub update_cache: bool,
+
+    /// Path to compressed timing store (default: `<repo>/.cutline/timings.bin.zst`).
+    #[arg(long)]
+    pub timings: Option<PathBuf>,
+
+    /// Target wall-clock seconds per shard when `shard` activates.
+    #[arg(long)]
+    pub target_seconds: Option<u64>,
+
+    /// Minimum shard count when `shard` activates.
+    #[arg(long)]
+    pub min_shards: Option<usize>,
+
+    /// Maximum shard count when `shard` activates.
+    #[arg(long)]
+    pub max_shards: Option<usize>,
+
+    /// Runner boot overhead in seconds (defaults to cutline.toml / 45s).
+    #[arg(long)]
+    pub boot_seconds: Option<u64>,
+
+    /// 1-based shard index to execute when running inside a CI matrix job (`--exec`).
+    #[arg(long)]
+    pub shard_index: Option<usize>,
+
+    /// Optional file path to write `PrOptimisePlan` JSON cleanly (never mixed with `--exec` stdout).
+    #[arg(long)]
+    pub plan_out: Option<PathBuf>,
+
+    /// Execute the active scoped builds and tests directly.
+    #[arg(long)]
+    pub exec: bool,
+
+    /// Emit machine-readable `PrOptimisePlan` JSON to stdout.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Emit GitHub Actions `strategy.matrix` JSON to stdout.
+    #[arg(long)]
+    pub matrix: bool,
+
+    /// Write Markdown summary table to `$GITHUB_STEP_SUMMARY` (when set) or stderr.
+    #[arg(long)]
+    pub summary: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OptimiseSubcommand {
+    /// Calibrate repo-level module eligibility once (static triage + optional `--probe` failing-test proof).
+    Calibrate(OptimiseCalibrateArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct OptimiseCalibrateArgs {
+    /// Optimisation goal to calibrate: `time`, `compute`, or `safe`.
+    #[arg(long, default_value = "time")]
+    pub goal: String,
+
+    /// Path to target git repository (default: current directory).
+    #[arg(long, default_value = ".")]
+    pub repo: PathBuf,
+
+    /// Number of recent commits for static triage (default: `15`).
+    #[arg(long, default_value_t = 15)]
+    pub latest: usize,
+
+    /// Run `N` offline fault-injection probes in an isolated worktree to verify real failing-test TIA recall (0 disables probing).
+    #[arg(long, default_value_t = 0)]
+    pub probe: usize,
+
+    /// Also inspect recent failed GitHub Actions PR runs via `gh` CLI when available.
+    #[arg(long)]
+    pub from_github: bool,
+
+    /// Write the calibrated `[optimise]` section into `cutline.toml` (in addition to `.cutline/profile.json`).
+    #[arg(long)]
+    pub apply: bool,
+
+    /// Restrict calibration to a matching package or workspace prefix.
+    #[arg(long)]
+    pub package: Option<String>,
+
+    /// Path to binary graph cache snapshot.
+    #[arg(long)]
+    pub cache: Option<PathBuf>,
+
+    /// Emit machine-readable `CalibrationReport` JSON to stdout.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -42,6 +181,10 @@ pub struct TiaArgs {
     /// Restrict analysis/execution to a matching package or workspace directory prefix (e.g. `server`).
     #[arg(long)]
     pub package: Option<String>,
+
+    /// Executing workflow ref (e.g. `$GITHUB_WORKFLOW_REF` or `.github/workflows/ci.yml`) for active-workflow scoping.
+    #[arg(long)]
+    pub workflow_file: Option<String>,
 
     /// Path to binary graph cache snapshot (default: `<repo>/.cutline/graph.bin.zst`).
     #[arg(long)]
@@ -64,6 +207,57 @@ pub struct TiaArgs {
     pub shadow: bool,
 
     /// Emit machine-readable `SelectionPlan` JSON to stdout.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Write Markdown summary table to `$GITHUB_STEP_SUMMARY` (when set) or stderr.
+    #[arg(long)]
+    pub summary: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ScopeArgs {
+    /// Base git revision (e.g. `origin/main` or parent commit SHA).
+    #[arg(long)]
+    pub base: String,
+
+    /// Head git revision (default: `HEAD`).
+    #[arg(long, default_value = "HEAD")]
+    pub head: String,
+
+    /// Path to target git repository (default: current directory).
+    #[arg(long, default_value = ".")]
+    pub repo: PathBuf,
+
+    /// Scope check target: `all`, `build`, `lint`, or `typecheck`.
+    #[arg(long, default_value = "all")]
+    pub target: String,
+
+    /// Restrict analysis/execution to a matching package or workspace directory prefix.
+    #[arg(long)]
+    pub package: Option<String>,
+
+    /// Executing workflow ref (`$GITHUB_WORKFLOW_REF` or `.github/workflows/ci.yml`) for active-workflow scoping.
+    #[arg(long)]
+    pub workflow_file: Option<String>,
+
+    /// Path to binary graph cache snapshot (default: `<repo>/.cutline/graph.bin.zst`).
+    #[arg(long)]
+    pub cache: Option<PathBuf>,
+
+    /// Disable reading or writing the binary graph cache snapshot.
+    #[arg(long)]
+    pub no_cache: bool,
+
+    /// Persist a refreshed graph snapshot after indexing.
+    #[arg(long)]
+    pub update_cache: bool,
+
+    /// Execute the scoped build/lint/typecheck commands directly.
+    #[arg(long)]
+    pub exec: bool,
+
+    /// Emit machine-readable `ScopePlan` JSON to stdout.
     #[arg(long)]
     pub json: bool,
 
@@ -244,13 +438,34 @@ pub struct MatrixArgs {
     #[arg(long)]
     pub latest: Option<usize>,
 
-    /// Comma-separated standalone modules to ablate via `2^k` power set (default: `tia,shard`).
-    #[arg(long, default_value = "tia,shard")]
+    /// Comma-separated standalone modules for `2^k` power-set ablations (default: `scope,tia,shard`).
+    #[arg(long, default_value = "scope,tia,shard")]
     pub modules: String,
+
+    /// Comma-separated `O(1)` goal targets (e.g. `baseline,time` or `baseline,time,compute,safe`).
+    /// Defaults to `baseline,time` automatically in `--mode exec` unless `--combos` or `--all-combos` is set.
+    #[arg(long)]
+    pub goals: Option<String>,
+
+    /// Explicit comma-separated module combinations to run (e.g. `baseline,scope+tia,scope+tia+shard`).
+    #[arg(long)]
+    pub combos: Option<String>,
+
+    /// Opt into the full `2^k` power set in `--mode exec` (default for `--mode replay`).
+    #[arg(long)]
+    pub all_combos: bool,
 
     /// Execution mode: `replay` (fast corpus evaluation) or `exec` (live isolated worktree execution).
     #[arg(long, default_value = "replay")]
     pub mode: String,
+
+    /// Optional per-PR durable JSONL checkpoint file (flushed after every PR; auto-resumes matching runs).
+    #[arg(long)]
+    pub checkpoint_file: Option<PathBuf>,
+
+    /// Emit one live NDJSON `pr_done` event line to stderr as soon as each PR completes.
+    #[arg(long)]
+    pub stream_events: bool,
 
     /// Restrict analysis/execution to a matching package or workspace prefix.
     #[arg(long)]
@@ -272,17 +487,13 @@ pub struct MatrixArgs {
     #[arg(long, default_value_t = 8)]
     pub max_shards: usize,
 
-    /// Fixed runner boot overhead in seconds for boot-aware `--shards auto` & Amdahl projection.
+    /// Fixed runner boot overhead in seconds for boot-aware `--shards auto`.
     #[arg(long)]
     pub boot_seconds: Option<u64>,
 
     /// Boulder-splitting threshold multiplier (`file_duration > ratio * budget`).
     #[arg(long)]
     pub boulder_ratio: Option<f64>,
-
-    /// Optional baseline GHA wall-clock duration in seconds for Amdahl projection in `replay` mode.
-    #[arg(long)]
-    pub baseline_wall_seconds: Option<f64>,
 
     /// Path to graph snapshot cache (default: `<repo>/.cutline/graph.bin.zst`).
     #[arg(long)]

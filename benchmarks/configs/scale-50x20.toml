@@ -16,7 +16,7 @@ lockfile = "benchmarks/locks/scale-50x20-v1.lock.json"
 [defaults]
 prs_per_repo = 20
 mode = "replay"
-modules = ["tia", "shard"]
+modules = ["scope", "tia", "shard"]
 shards = "auto"
 target_seconds = 180
 boot_seconds = 45

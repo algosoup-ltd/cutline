@@ -1,40 +1,55 @@
-//! Standalone, language-agnostic `2^k` empirical ablation harness (`cutline matrix`, Issue #8).
+//! Standalone, language-agnostic `2^k` empirical ablation harness (`cutline matrix`).
 //!
-//! Orchestrates any enabled subset of standalone Cutline modules (`tia`, `shard`, future `filter`)
-//! across real pull requests in either `replay` (fast corpus evaluation) or `exec` (live isolated
-//! git worktree execution), enforcing a strict `< 100%` recall safety disqualification invariant.
+//! Enforces the 2-Piece Benchmark Honesty Architecture:
+//! - `MatrixMode::Replay` (`TimingProvenance::StaticOnly`): measures strictly real static graph
+//!   metrics (`% tests skipped`, `% packages skipped`, fallback rates, co-edited recall, warm
+//!   analysis ms, cache bytes). Wall-clock, compute, speedup, and cold shard skew are strictly
+//!   `None` (`null`) — ZERO synthetic Amdahl projections or uniform 1,000ms cold-start skew.
+//! - `MatrixMode::Exec` (`TimingProvenance::MeasuredLive`): runs every enabled combination in
+//!   isolated git worktrees, auto-captures real baseline per-package durations into the PR's
+//!   timing store when no external store is loaded, and reports 100% measured wall-clock, compute,
+//!   live shard skew, and pass/fail recall.
 
+pub mod checkpoint;
+mod exec_worktree;
+mod goal_runner;
+
+use crate::checkpoint::CheckpointWriter;
+use crate::exec_worktree::{
+    WorktreeGuard, clone_target_dir_cow, prepare_base_cargo_target, run_specs_recorded,
+};
+use crate::goal_runner::{evaluate_goal_exec_cell, evaluate_goal_replay_cell};
 use cutline_core::adapter_contract::{
-    AdapterMatch, CommandBuildOptions, ExecSpec, LanguageAdapter,
+    AdapterMatch, CommandBuildOptions, ExecSpec, LanguageAdapter, coalesce_scope_specs,
 };
 use cutline_core::cutline_config::CutlineConfig;
 use cutline_core::graph_ir::TestUnit;
 use cutline_core::identifiers::RepoRelPath;
 use cutline_core::matrix_report::{
     MATRIX_REPORT_SCHEMA_VERSION, MatrixCellResult, MatrixMode, MatrixReport, MatrixRowSummary,
-    PrMatrixRecord, RecordedCommand,
+    PrMatrixRecord, RecordedCommand, TimingProvenance,
 };
+use cutline_core::optimise_plan::{OptimiseGoal, RepoOptimiseProfile};
+use cutline_core::scope_plan::{ScopeMode, ScopePlan, ScopeTarget};
 use cutline_core::selection_plan::{SelectionMode, SelectionPlan};
+use cutline_core::timing_report::TimingRecord;
+use cutline_graph::git_diff_reader::GitDiffReader;
+use cutline_optimise::load_profile;
+use cutline_scope::{ScopeError, ScopeRequest, analyse_scope};
 use cutline_shard::{
     ShardPackOptions, ShardSizing, TimingLoadOutcome, TimingStore, pack_shards_with_options,
 };
-use cutline_tia::git_diff_reader::GitDiffReader;
 use cutline_tia::{AnalyseRequest, TiaError, analyse_impact_with_inventory};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Instant;
 use thiserror::Error;
-
-/// Default test-execution share of a CI job from the 50-repo empirical GHA study (Amdahl model).
-const DEFAULT_AMDAHL_TEST_SHARE: f64 = 0.70;
 
 #[derive(Debug, Error)]
 pub enum MatrixError {
     #[error("no PR commits supplied to cutline matrix")]
     EmptyPrList,
-    #[error("unknown matrix module '{0}' (supported: tia, shard)")]
+    #[error("unknown matrix module '{0}' (supported: scope, tia, shard)")]
     UnknownModule(String),
     #[error(
         "matrix run budget exceeded: {requested} cell runs ({prs} PRs x {combos} combos) exceeds --max-runs {max_runs}"
@@ -47,15 +62,20 @@ pub enum MatrixError {
     },
     #[error("TIA analysis error: {0}")]
     Tia(#[from] TiaError),
+    #[error("Scope analysis error: {0}")]
+    Scope(#[from] ScopeError),
     #[error("git worktree error: {0}")]
     Worktree(String),
     #[error("adapter error: {0}")]
     Adapter(String),
+    #[error("checkpoint error: {0}")]
+    Checkpoint(String),
 }
 
-/// Standalone modules currently composable inside `cutline matrix`.
+/// Standalone orthogonal modules composable inside `cutline matrix` (`2^3 = 8` power set).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MatrixModule {
+    Scope,
     Tia,
     Shard,
 }
@@ -63,6 +83,7 @@ pub enum MatrixModule {
 impl MatrixModule {
     pub fn parse(raw: &str) -> Result<Self, MatrixError> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "scope" => Ok(Self::Scope),
             "tia" => Ok(Self::Tia),
             "shard" => Ok(Self::Shard),
             other => Err(MatrixError::UnknownModule(other.to_owned())),
@@ -71,6 +92,7 @@ impl MatrixModule {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Scope => "scope",
             Self::Tia => "tia",
             Self::Shard => "shard",
         }
@@ -98,18 +120,55 @@ pub struct PrSpec {
     pub label: String,
 }
 
+/// One target row evaluated per PR inside `cutline matrix`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MatrixTarget {
+    Baseline,
+    Goal(OptimiseGoal),
+    Combo(ModuleCombo),
+}
+
+impl MatrixTarget {
+    pub fn name(&self) -> String {
+        match self {
+            Self::Baseline => "baseline".to_owned(),
+            Self::Goal(g) => g.as_str().to_owned(),
+            Self::Combo(c) => c.name.clone(),
+        }
+    }
+
+    pub fn uses_scope(&self) -> bool {
+        match self {
+            Self::Baseline => false,
+            Self::Goal(g) => matches!(g, OptimiseGoal::Time | OptimiseGoal::Compute),
+            Self::Combo(c) => c.has(MatrixModule::Scope),
+        }
+    }
+}
+
+/// Selects whether `cutline matrix` evaluates `O(1)` goals (`baseline,time`), explicit combos,
+/// or the exhaustive `2^k` power set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MatrixTargetSpec {
+    Goals(Vec<MatrixTarget>),
+    Combos(Vec<ModuleCombo>),
+    PowerSet,
+}
+
 pub struct MatrixRequest<'a> {
     pub repo_root: &'a Path,
     pub repo_id: String,
     pub prs: Vec<PrSpec>,
     pub modules: Vec<MatrixModule>,
+    pub target_spec: MatrixTargetSpec,
     pub mode: MatrixMode,
     pub package_filter: Option<&'a str>,
     pub cache_path: Option<PathBuf>,
     pub timings_path: Option<PathBuf>,
+    pub checkpoint_path: Option<PathBuf>,
+    pub stream_events: bool,
     pub shard_sizing: ShardSizing,
     pub shard_options: ShardPackOptions,
-    pub baseline_wall_seconds: Option<f64>,
     pub max_runs: usize,
     pub config: &'a CutlineConfig,
     pub adapters: &'a [&'a dyn LanguageAdapter],
@@ -144,24 +203,51 @@ pub fn build_power_set(modules: &[MatrixModule]) -> Vec<ModuleCombo> {
     combos
 }
 
-/// Runs the `2^k` ablation across all `req.prs`, returning a self-contained `MatrixReport`.
+/// Runs the selected targets (`--goals`, `--combos`, or `2^k` power set) across all `req.prs`,
+/// flushing each completed PR to `--checkpoint-file` / `--stream-events` as soon as it finishes.
 pub fn run_matrix(req: &MatrixRequest<'_>) -> Result<MatrixReport, MatrixError> {
     if req.prs.is_empty() {
         return Err(MatrixError::EmptyPrList);
     }
 
-    let combos = build_power_set(&req.modules);
-    let requested_runs = req.prs.len().saturating_mul(combos.len());
+    let targets: Vec<MatrixTarget> = match &req.target_spec {
+        MatrixTargetSpec::Goals(list) => list.clone(),
+        MatrixTargetSpec::Combos(list) => list
+            .iter()
+            .map(|c| {
+                if c.modules.is_empty() {
+                    MatrixTarget::Baseline
+                } else {
+                    MatrixTarget::Combo(c.clone())
+                }
+            })
+            .collect(),
+        MatrixTargetSpec::PowerSet => build_power_set(&req.modules)
+            .into_iter()
+            .map(|c| {
+                if c.modules.is_empty() {
+                    MatrixTarget::Baseline
+                } else {
+                    MatrixTarget::Combo(c)
+                }
+            })
+            .collect(),
+    };
+
+    let target_names: Vec<String> = targets.iter().map(MatrixTarget::name).collect();
+    let requested_runs = req.prs.len().saturating_mul(targets.len());
     if requested_runs > req.max_runs {
         return Err(MatrixError::BudgetExceeded {
             requested: requested_runs,
             prs: req.prs.len(),
-            combos: combos.len(),
+            combos: targets.len(),
             max_runs: req.max_runs,
         });
     }
 
-    let timing_store = match &req.timings_path {
+    let loaded_profile: Option<RepoOptimiseProfile> = load_profile(req.repo_root).ok().flatten();
+
+    let loaded_timing_store = match &req.timings_path {
         Some(path) => match TimingStore::load(path) {
             TimingLoadOutcome::Loaded(s) => s,
             TimingLoadOutcome::Missing | TimingLoadOutcome::Invalidated { .. } => {
@@ -179,37 +265,95 @@ pub fn run_matrix(req: &MatrixRequest<'_>) -> Result<MatrixReport, MatrixError> 
         }
     };
 
-    let mut pr_records = Vec::with_capacity(req.prs.len());
+    let provenance = match req.mode {
+        MatrixMode::Replay => TimingProvenance::StaticOnly,
+        MatrixMode::Exec => TimingProvenance::MeasuredLive,
+    };
 
-    for pr in &req.prs {
+    let checkpoint_fingerprint = format!(
+        "pkg={:?}|sizing={:?}|boot={}|boulder={:.3}|gain={:.2}|profile={}",
+        req.package_filter,
+        req.shard_sizing,
+        req.shard_options.boot_overhead_ms,
+        req.shard_options.boulder_ratio,
+        req.shard_options.min_marginal_gain_pct,
+        loaded_profile
+            .as_ref()
+            .and_then(|p| serde_json::to_string(p).ok())
+            .unwrap_or_default()
+    );
+
+    let checkpoint = CheckpointWriter::open(
+        req.checkpoint_path.as_deref(),
+        &req.repo_id,
+        req.mode,
+        &target_names,
+        &checkpoint_fingerprint,
+        req.stream_events,
+    )?;
+
+    let mut pr_records = Vec::with_capacity(req.prs.len());
+    let total_prs = req.prs.len();
+
+    for (idx, pr) in req.prs.iter().enumerate() {
+        let resolved_base = GitDiffReader::resolve_commit(req.repo_root, &pr.base_rev).ok();
+        let resolved_head = GitDiffReader::resolve_commit(req.repo_root, &pr.head_rev).ok();
+        if let (Some(base_sha), Some(head_sha)) =
+            (resolved_base.as_deref(), resolved_head.as_deref())
+            && let Some(resumed) = checkpoint.find_resumed(base_sha, head_sha)
+        {
+            checkpoint.record_pr(idx + 1, total_prs, &resumed, true)?;
+            pr_records.push(resumed);
+            continue;
+        }
+
         let record = match req.mode {
-            MatrixMode::Replay => evaluate_pr_replay(req, pr, &combos, &timing_store)?,
-            MatrixMode::Exec => evaluate_pr_exec(req, pr, &combos, &timing_store)?,
+            MatrixMode::Replay => evaluate_pr_replay(
+                req,
+                pr,
+                &targets,
+                loaded_profile.as_ref(),
+                &loaded_timing_store,
+            )?,
+            MatrixMode::Exec => evaluate_pr_exec(
+                req,
+                pr,
+                &targets,
+                loaded_profile.as_ref(),
+                &loaded_timing_store,
+            )?,
         };
+        checkpoint.record_pr(idx + 1, total_prs, &record, false)?;
         pr_records.push(record);
     }
 
-    let summary_rows = aggregate_summaries(&combos, &pr_records, req.mode);
+    let summary_rows = aggregate_summaries(&target_names, &pr_records, req.mode);
     let disqualified_combos: Vec<String> = summary_rows
         .iter()
         .filter(|r| r.disqualified)
         .map(|r| r.combo.clone())
         .collect();
 
-    // Withhold safety certification if baseline itself errored (missing runner / broken checkout).
+    // Honesty invariant: `safe_winner` is ONLY emitted when real wall-clock execution occurred
+    // (`MeasuredLive`) and baseline did not error. On `StaticOnly` replay, `safe_winner` is `None`.
     let baseline_errored = summary_rows
         .iter()
         .any(|r| r.combo == "baseline" && r.error_count > 0);
-    let safe_winner = if baseline_errored {
+    let safe_winner = if provenance != TimingProvenance::MeasuredLive || baseline_errored {
         None
     } else {
         summary_rows
             .iter()
-            .filter(|r| !r.disqualified)
+            .filter(|r| !r.disqualified && r.mean_wall_clock_ms.is_some())
             .min_by(|a, b| {
                 a.mean_wall_clock_ms
-                    .cmp(&b.mean_wall_clock_ms)
-                    .then_with(|| a.mean_compute_ms.cmp(&b.mean_compute_ms))
+                    .unwrap_or(u64::MAX)
+                    .cmp(&b.mean_wall_clock_ms.unwrap_or(u64::MAX))
+                    .then_with(|| {
+                        a.mean_compute_ms
+                            .unwrap_or(u64::MAX)
+                            .cmp(&b.mean_compute_ms.unwrap_or(u64::MAX))
+                    })
             })
             .map(|r| r.combo.clone())
     };
@@ -218,15 +362,18 @@ pub fn run_matrix(req: &MatrixRequest<'_>) -> Result<MatrixReport, MatrixError> 
         schema_version: MATRIX_REPORT_SCHEMA_VERSION,
         cutline_version: env!("CARGO_PKG_VERSION").to_owned(),
         mode: req.mode,
+        timing_provenance: provenance,
         repo_id: req.repo_id.clone(),
-        modules_evaluated: req
-            .modules
-            .iter()
-            .map(|m| m.as_str().to_owned())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect(),
-        baseline_wall_seconds: req.baseline_wall_seconds,
+        modules_evaluated: match &req.target_spec {
+            MatrixTargetSpec::Goals(_) => target_names,
+            _ => req
+                .modules
+                .iter()
+                .map(|m| m.as_str().to_owned())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+        },
         prs: pr_records,
         summary_rows,
         safe_winner,
@@ -237,9 +384,14 @@ pub fn run_matrix(req: &MatrixRequest<'_>) -> Result<MatrixReport, MatrixError> 
 fn evaluate_pr_replay(
     req: &MatrixRequest<'_>,
     pr: &PrSpec,
-    combos: &[ModuleCombo],
+    targets: &[MatrixTarget],
+    profile: Option<&RepoOptimiseProfile>,
     timing_store: &TimingStore,
 ) -> Result<PrMatrixRecord, MatrixError> {
+    let any_scope = targets.iter().any(MatrixTarget::uses_scope);
+
+    // Run TIA first (updates cache snapshot on disk if configured); then Scope reuses the exact
+    // same warm snapshot at `resolved_head` with zero double Tree-sitter parsing!
     let (tia_plan, all_tests) = analyse_impact_with_inventory(&AnalyseRequest {
         repo_root: req.repo_root,
         base_rev: &pr.base_rev,
@@ -247,9 +399,27 @@ fn evaluate_pr_replay(
         cache_path: req.cache_path.clone(),
         update_cache: req.cache_path.is_some(),
         package_filter: req.package_filter,
+        workflow_file: None,
         config: req.config,
         adapters: req.adapters,
     })?;
+
+    let scope_plan: Option<ScopePlan> = if any_scope {
+        Some(analyse_scope(&ScopeRequest {
+            repo_root: req.repo_root,
+            base_rev: &pr.base_rev,
+            head_rev: &pr.head_rev,
+            target: ScopeTarget::Build,
+            cache_path: req.cache_path.clone(),
+            update_cache: false,
+            package_filter: req.package_filter,
+            workflow_file: None,
+            config: req.config,
+            adapters: req.adapters,
+        })?)
+    } else {
+        None
+    };
 
     let cache_bytes = req
         .cache_path
@@ -258,23 +428,44 @@ fn evaluate_pr_replay(
         .map(|m| m.len());
 
     let total_tests = tia_plan.total_discovered_tests.max(all_tests.len());
+    let total_packages = scope_plan
+        .as_ref()
+        .map(|sp| sp.total_packages)
+        .unwrap_or_else(|| {
+            detect_workspaces(req.repo_root, req.adapters, req.package_filter)
+                .map(|w| w.len())
+                .unwrap_or(0)
+        });
     let coedited_recall = compute_coedited_test_recall(&tia_plan, &all_tests);
-
-    // Estimate baseline wall-clock (preferring real GHA baseline when configured).
-    let baseline_shard = pack_shards_with_options(
-        &all_tests,
-        timing_store,
-        ShardSizing::Fixed(1),
-        req.shard_options,
-    );
-    let baseline_wall_ms = req
-        .baseline_wall_seconds
-        .map(|s| (s * 1000.0).round() as u64)
-        .unwrap_or(baseline_shard.metrics.predicted_wall_clock_ms.max(1));
 
     let mut cells: BTreeMap<String, MatrixCellResult> = BTreeMap::new();
 
-    for combo in combos {
+    for target in targets {
+        if let MatrixTarget::Goal(goal) = target {
+            let cell = evaluate_goal_replay_cell(
+                *goal,
+                req,
+                profile,
+                scope_plan.as_ref(),
+                &tia_plan,
+                &all_tests,
+                total_tests,
+                total_packages,
+                cache_bytes,
+                timing_store,
+            );
+            cells.insert(cell.combo.clone(), cell);
+            continue;
+        }
+        let empty_combo = ModuleCombo {
+            name: "baseline".to_owned(),
+            modules: BTreeSet::new(),
+        };
+        let combo = match target {
+            MatrixTarget::Combo(c) => c,
+            MatrixTarget::Baseline | MatrixTarget::Goal(_) => &empty_combo,
+        };
+        let use_scope = combo.has(MatrixModule::Scope);
         let use_tia = combo.has(MatrixModule::Tia);
         let use_shard = combo.has(MatrixModule::Shard);
 
@@ -291,80 +482,62 @@ fn evaluate_pr_replay(
             &all_tests
         };
 
-        let shard_plan = if use_shard {
-            Some(pack_shards_with_options(
+        let (chosen_shards, split_boulders) = if use_shard {
+            let sp = pack_shards_with_options(
                 tests_for_packing,
                 timing_store,
                 req.shard_sizing,
                 req.shard_options,
-            ))
+            );
+            (sp.chosen_shards, sp.split_boulder_files)
         } else {
-            None
+            (1, Vec::new())
         };
 
-        // Project realistic Amdahl wall-clock & compute time with one consistent fixed-cost model
-        // across baseline, tia, shard, and tia+shard.
-        let (wall_clock_ms, compute_ms, chosen_shards, split_boulders, skew) =
-            if let Some(ref sp) = shard_plan {
-                let (wall, comp) = if let Some(gha_s) = req.baseline_wall_seconds {
-                    project_amdahl_wall_and_compute_ms(
-                        gha_s,
-                        reduction_pct,
-                        sp.chosen_shards,
-                        sp.metrics.skew_ratio,
-                        req.shard_options.boot_overhead_ms,
-                    )
-                } else {
-                    (
-                        sp.metrics.predicted_wall_clock_ms,
-                        sp.metrics.total_estimated_ms.saturating_add(
-                            req.shard_options.boot_overhead_ms * sp.chosen_shards as u64,
-                        ),
-                    )
-                };
+        let (scope_mode, affected_packages, package_reduction_pct, should_run_ci) =
+            if use_scope && let Some(ref sp) = scope_plan {
                 (
-                    wall,
-                    comp,
-                    sp.chosen_shards,
-                    sp.split_boulder_files.clone(),
-                    sp.metrics.skew_ratio,
+                    Some(sp.mode),
+                    Some(sp.affected_packages.len()),
+                    Some(sp.package_reduction_pct),
+                    Some(sp.should_run_ci),
                 )
             } else {
-                let (wall, comp) = if let Some(gha_s) = req.baseline_wall_seconds {
-                    project_amdahl_wall_and_compute_ms(
-                        gha_s,
-                        reduction_pct,
-                        1,
-                        1.0,
-                        req.shard_options.boot_overhead_ms,
-                    )
-                } else if use_tia {
-                    let single = pack_shards_with_options(
-                        tests_for_packing,
-                        timing_store,
-                        ShardSizing::Fixed(1),
-                        req.shard_options,
-                    );
-                    (
-                        single.metrics.predicted_wall_clock_ms,
-                        single.metrics.predicted_wall_clock_ms,
-                    )
-                } else {
-                    (baseline_wall_ms, baseline_wall_ms)
-                };
-                (wall, comp, 1, Vec::new(), 1.0)
+                (None, None, None, None)
             };
 
-        let planned_cmds: Vec<String> = if use_tia {
-            tia_plan
-                .commands
-                .iter()
-                .map(|c| format!("{} {}", c.program, c.args.join(" ")))
-                .collect()
-        } else {
-            Vec::new()
+        let mut planned_cmds: Vec<String> = Vec::new();
+        if use_scope && let Some(ref sp) = scope_plan {
+            planned_cmds.extend(
+                sp.build_commands
+                    .iter()
+                    .map(|c| format!("{} {}", c.program, c.args.join(" "))),
+            );
+        }
+        if use_tia {
+            planned_cmds.extend(
+                tia_plan
+                    .commands
+                    .iter()
+                    .map(|c| format!("{} {}", c.program, c.args.join(" "))),
+            );
+        }
+
+        let analysis_ms = match (use_tia, use_scope) {
+            (true, _) => tia_plan.analysis_ms,
+            (false, true) => scope_plan.as_ref().map(|s| s.analysis_ms).unwrap_or(0),
+            (false, false) => 0,
         };
 
+        let mut fallback_reasons = Vec::new();
+        if use_tia {
+            fallback_reasons = tia_plan.fallback_reasons.clone();
+        } else if use_scope && let Some(ref sp) = scope_plan {
+            fallback_reasons = sp.fallback_reasons.clone();
+        }
+
+        // Strict Honesty Invariant: StaticOnly replay NEVER emits synthetic wall_clock_ms,
+        // compute_ms, or cold-start uniform skew_ratio.
         cells.insert(
             combo.name.clone(),
             MatrixCellResult {
@@ -373,25 +546,36 @@ fn evaluate_pr_replay(
                 total_tests,
                 reduction_pct,
                 selection_mode: if use_tia { Some(tia_plan.mode) } else { None },
-                fallback_reasons: if use_tia {
-                    tia_plan.fallback_reasons.clone()
-                } else {
-                    Vec::new()
-                },
-                analysis_ms: if use_tia { tia_plan.analysis_ms } else { 0 },
-                cache_hit: use_tia && tia_plan.cache_hit,
+                scope_mode,
+                affected_packages,
+                total_packages,
+                package_reduction_pct,
+                should_run_ci,
+                fallback_reasons,
+                analysis_ms,
+                cache_hit: (use_tia && tia_plan.cache_hit)
+                    || (!use_tia && use_scope && scope_plan.as_ref().is_some_and(|s| s.cache_hit)),
                 cache_delta_files: if use_tia {
                     tia_plan.cache_delta_files
+                } else if use_scope {
+                    scope_plan
+                        .as_ref()
+                        .map(|s| s.cache_delta_files)
+                        .unwrap_or(0)
                 } else {
                     0
                 },
-                cache_bytes: if use_tia { cache_bytes } else { None },
+                cache_bytes: if use_tia || use_scope {
+                    cache_bytes
+                } else {
+                    None
+                },
                 coverage_hits: if use_tia { tia_plan.coverage_hits } else { 0 },
                 chosen_shards,
                 split_boulder_files: split_boulders,
-                predicted_skew_ratio: skew,
-                wall_clock_ms,
-                compute_ms,
+                predicted_skew_ratio: None,
+                wall_clock_ms: None,
+                compute_ms: None,
                 baseline_failed: false,
                 combo_failed: false,
                 recall_pct: if use_tia {
@@ -401,6 +585,9 @@ fn evaluate_pr_replay(
                 },
                 commands_executed: Vec::new(),
                 planned_commands: planned_cmds,
+                active_modules: Vec::new(),
+                decision_summary: None,
+                decision_ms: None,
                 error: None,
             },
         );
@@ -418,15 +605,17 @@ fn evaluate_pr_replay(
 fn evaluate_pr_exec(
     req: &MatrixRequest<'_>,
     pr: &PrSpec,
-    combos: &[ModuleCombo],
-    timing_store: &TimingStore,
+    targets: &[MatrixTarget],
+    profile: Option<&RepoOptimiseProfile>,
+    base_timing_store: &TimingStore,
 ) -> Result<PrMatrixRecord, MatrixError> {
     let resolved_head = GitDiffReader::resolve_commit(req.repo_root, &pr.head_rev)
         .map_err(|e| MatrixError::Worktree(format!("failed resolving {}: {e}", pr.head_rev)))?;
 
-    // Isolated detached worktree with RAII cleanup so live execution never mutates the repo.
     let wt_guard = WorktreeGuard::create(req.repo_root, &resolved_head)?;
     let wt_root = wt_guard.path();
+
+    let any_scope = targets.iter().any(MatrixTarget::uses_scope);
 
     let (tia_plan, all_tests) = analyse_impact_with_inventory(&AnalyseRequest {
         repo_root: wt_root,
@@ -435,9 +624,27 @@ fn evaluate_pr_exec(
         cache_path: req.cache_path.clone(),
         update_cache: req.cache_path.is_some(),
         package_filter: req.package_filter,
+        workflow_file: None,
         config: req.config,
         adapters: req.adapters,
     })?;
+
+    let scope_plan: Option<ScopePlan> = if any_scope {
+        Some(analyse_scope(&ScopeRequest {
+            repo_root: wt_root,
+            base_rev: &pr.base_rev,
+            head_rev: &resolved_head,
+            target: ScopeTarget::Build,
+            cache_path: req.cache_path.clone(),
+            update_cache: false,
+            package_filter: req.package_filter,
+            workflow_file: None,
+            config: req.config,
+            adapters: req.adapters,
+        })?)
+    } else {
+        None
+    };
 
     let cache_bytes = req
         .cache_path
@@ -447,9 +654,17 @@ fn evaluate_pr_exec(
 
     let workspaces = detect_workspaces(wt_root, req.adapters, req.package_filter)?;
     let total_tests = tia_plan.total_discovered_tests.max(all_tests.len());
+    let total_packages = workspaces.len();
 
-    // Always run `baseline` first so we know ground-truth pass/fail status for recall checking.
-    let baseline_specs = build_workspace_specs(
+    // When `scope` is part of the ablation, measure full workspace build commands on non-scope
+    // combos vs scoped build commands on `scope` combos so build+test wall-clock is 100% apples-to-apples.
+    let full_build_specs = if any_scope {
+        build_all_workspace_scope_specs(req.adapters, &workspaces, ScopeTarget::Build, req.config)?
+    } else {
+        Vec::new()
+    };
+
+    let baseline_test_specs = build_workspace_specs(
         req.adapters,
         &workspaces,
         &all_tests,
@@ -457,16 +672,78 @@ fn evaluate_pr_exec(
         &CommandBuildOptions::full_suite(),
         req.config,
     )?;
+
+    let mut baseline_all_specs = full_build_specs.clone();
+    baseline_all_specs.extend(baseline_test_specs.clone());
+
+    // Prepare an immutable `base_rev` Cargo compile cache (simulating CI's warm cache from `main`)
+    // so every combo in `2^k` starts from the EXACT same compile state — eliminating warm-up bias
+    // where `baseline` would otherwise pre-compile `head_rev` for subsequent combos.
+    let uses_cargo = baseline_all_specs.iter().any(|s| s.program == "cargo");
+    let base_cargo_target = if uses_cargo && std::env::var_os("CARGO_TARGET_DIR").is_none() {
+        Some(prepare_base_cargo_target(
+            req.repo_root,
+            &tia_plan.base_rev,
+            &workspaces,
+        ))
+    } else {
+        None
+    };
+
+    let baseline_target = base_cargo_target
+        .as_deref()
+        .and_then(|base| clone_target_dir_cow(base, wt_guard.scratch_root(), "baseline"));
     let (base_cmds, base_test_failed, base_wall_ms, base_err) =
-        run_specs_recorded(req.repo_root, wt_root, &baseline_specs);
+        run_specs_recorded(wt_root, &baseline_all_specs, baseline_target.as_deref());
+    if let Some(ref dir) = baseline_target {
+        let _ = fs::remove_dir_all(dir);
+    }
     let base_failed = base_test_failed && base_err.is_none();
 
+    // Auto-seed an in-memory TimingStore from real measured baseline per-package test durations
+    // when no pre-ingested timing store exists, so live LPT sharding packs real heavy vs fast packages.
+    let mut live_timing_store = base_timing_store.clone();
+    if live_timing_store.entries.is_empty() {
+        seed_timings_from_baseline(&mut live_timing_store, &base_cmds, &all_tests);
+    }
+
     let mut cells: BTreeMap<String, MatrixCellResult> = BTreeMap::new();
-    for combo in combos {
+    for target in targets {
+        if let MatrixTarget::Goal(goal) = target {
+            let cell = evaluate_goal_exec_cell(
+                *goal,
+                req,
+                wt_root,
+                wt_guard.scratch_root(),
+                &workspaces,
+                profile,
+                scope_plan.as_ref(),
+                &tia_plan,
+                &all_tests,
+                &full_build_specs,
+                base_cargo_target.as_deref(),
+                base_failed,
+                total_tests,
+                total_packages,
+                cache_bytes,
+                &live_timing_store,
+            )?;
+            cells.insert(cell.combo.clone(), cell);
+            continue;
+        }
+        let empty_combo = ModuleCombo {
+            name: "baseline".to_owned(),
+            modules: BTreeSet::new(),
+        };
+        let combo = match target {
+            MatrixTarget::Combo(c) => c,
+            MatrixTarget::Baseline | MatrixTarget::Goal(_) => &empty_combo,
+        };
+        let use_scope = combo.has(MatrixModule::Scope);
         let use_tia = combo.has(MatrixModule::Tia);
         let use_shard = combo.has(MatrixModule::Shard);
 
-        if !use_tia && !use_shard {
+        if !use_scope && !use_tia && !use_shard {
             cells.insert(
                 combo.name.clone(),
                 MatrixCellResult {
@@ -475,6 +752,11 @@ fn evaluate_pr_exec(
                     total_tests,
                     reduction_pct: 0.0,
                     selection_mode: None,
+                    scope_mode: None,
+                    affected_packages: None,
+                    total_packages,
+                    package_reduction_pct: None,
+                    should_run_ci: None,
                     fallback_reasons: Vec::new(),
                     analysis_ms: 0,
                     cache_hit: false,
@@ -483,18 +765,49 @@ fn evaluate_pr_exec(
                     coverage_hits: 0,
                     chosen_shards: 1,
                     split_boulder_files: Vec::new(),
-                    predicted_skew_ratio: 1.0,
-                    wall_clock_ms: base_wall_ms,
-                    compute_ms: base_wall_ms,
+                    predicted_skew_ratio: Some(1.0),
+                    wall_clock_ms: Some(base_wall_ms),
+                    compute_ms: Some(base_wall_ms),
                     baseline_failed: base_failed,
                     combo_failed: base_failed,
                     recall_pct: Some(100.0),
                     commands_executed: base_cmds.clone(),
                     planned_commands: Vec::new(),
+                    active_modules: Vec::new(),
+                    decision_summary: None,
+                    decision_ms: None,
                     error: base_err.clone(),
                 },
             );
             continue;
+        }
+
+        // Phase A (if `scope` is in the matrix): run either scoped build commands or full build commands.
+        let combo_target = base_cargo_target
+            .as_deref()
+            .and_then(|base| clone_target_dir_cow(base, wt_guard.scratch_root(), &combo.name));
+        let mut cell_recorded = Vec::new();
+        let mut build_wall_ms = 0u64;
+        let mut build_failed = false;
+        let mut cell_err: Option<String> = None;
+
+        if any_scope {
+            let build_specs = if use_scope {
+                scope_plan
+                    .as_ref()
+                    .map(|sp| sp.build_commands.clone())
+                    .unwrap_or_default()
+            } else {
+                full_build_specs.clone()
+            };
+            if !build_specs.is_empty() {
+                let (b_cmds, b_failed, b_dur, b_err) =
+                    run_specs_recorded(wt_root, &build_specs, combo_target.as_deref());
+                cell_recorded.extend(b_cmds);
+                build_wall_ms = b_dur;
+                build_failed = b_failed && b_err.is_none();
+                cell_err = b_err;
+            }
         }
 
         let selected_tests = if use_tia {
@@ -505,181 +818,180 @@ fn evaluate_pr_exec(
         let (_, reduction_pct) =
             SelectionPlan::compute_reduction(selected_tests.len(), total_tests);
 
-        if use_shard {
-            if use_tia
-                && tia_plan.mode == SelectionMode::FullFallback
-                && tia_plan.selected_tests.is_empty()
-                && !tia_plan.commands.is_empty()
-            {
-                let (cmds, failed, dur, err) =
-                    run_specs_recorded(req.repo_root, wt_root, &tia_plan.commands);
-                let combo_failed = failed && err.is_none();
-                let recall_pct = if base_err.is_some() {
-                    None
-                } else if base_failed {
-                    Some(if combo_failed { 100.0 } else { 0.0 })
-                } else {
-                    Some(100.0)
-                };
-                cells.insert(
-                    combo.name.clone(),
-                    MatrixCellResult {
-                        combo: combo.name.clone(),
-                        selected_tests: 0,
-                        total_tests,
-                        reduction_pct: 0.0,
-                        selection_mode: Some(tia_plan.mode),
-                        fallback_reasons: tia_plan.fallback_reasons.clone(),
-                        analysis_ms: tia_plan.analysis_ms,
-                        cache_hit: tia_plan.cache_hit,
-                        cache_delta_files: tia_plan.cache_delta_files,
-                        cache_bytes,
-                        coverage_hits: tia_plan.coverage_hits,
-                        chosen_shards: 1,
-                        split_boulder_files: Vec::new(),
-                        predicted_skew_ratio: 1.0,
-                        wall_clock_ms: dur.saturating_add(tia_plan.analysis_ms),
-                        compute_ms: dur,
-                        baseline_failed: base_failed,
-                        combo_failed,
-                        recall_pct,
-                        commands_executed: cmds,
-                        planned_commands: Vec::new(),
-                        error: err,
-                    },
+        let (scope_mode, affected_packages, package_reduction_pct, should_run_ci) =
+            if use_scope && let Some(ref sp) = scope_plan {
+                (
+                    Some(sp.mode),
+                    Some(sp.affected_packages.len()),
+                    Some(sp.package_reduction_pct),
+                    Some(sp.should_run_ci),
+                )
+            } else {
+                (None, None, None, None)
+            };
+
+        let analysis_ms = match (use_tia, use_scope) {
+            (true, _) => tia_plan.analysis_ms,
+            (false, true) => scope_plan.as_ref().map(|s| s.analysis_ms).unwrap_or(0),
+            (false, false) => 0,
+        };
+
+        // Phase B: execute test suite (sharded or single runner).
+        let (chosen_shards, split_boulders, live_skew, test_wall_ms, test_compute_ms, test_failed) =
+            if use_shard {
+                let shard_plan = pack_shards_with_options(
+                    selected_tests,
+                    &live_timing_store,
+                    req.shard_sizing,
+                    req.shard_options,
                 );
-                continue;
-            }
+                let build_opts = CommandBuildOptions::for_shard(
+                    shard_plan.split_boulder_files.clone(),
+                    shard_plan.chosen_shards > 1,
+                );
+                let mut shard_durations = Vec::new();
+                let mut any_failed = false;
 
-            let shard_plan = pack_shards_with_options(
-                selected_tests,
-                timing_store,
-                req.shard_sizing,
-                req.shard_options,
-            );
-            let build_opts = CommandBuildOptions::for_shard(
-                shard_plan.split_boulder_files.clone(),
-                shard_plan.chosen_shards > 1,
-            );
-            let mut all_recorded = Vec::new();
-            let mut shard_durations = Vec::new();
-            let mut any_failed = false;
-            let mut first_err: Option<String> = None;
+                for shard in &shard_plan.shards {
+                    if shard.tests.is_empty() {
+                        shard_durations.push(0);
+                        continue;
+                    }
+                    let specs = build_workspace_specs(
+                        req.adapters,
+                        &workspaces,
+                        &shard.tests,
+                        &all_tests,
+                        &build_opts,
+                        req.config,
+                    )?;
+                    let shard_target = if shard_plan.chosen_shards > 1 {
+                        // In multi-shard execution, each shard simulates an independent CI runner
+                        // starting from the same `base_rev` cache (never sharing head builds across shards).
+                        let shard_tag = format!("{}-s{}", combo.name, shard.index);
+                        base_cargo_target.as_deref().and_then(|base| {
+                            clone_target_dir_cow(base, wt_guard.scratch_root(), &shard_tag)
+                        })
+                    } else {
+                        None
+                    };
+                    let effective_target = shard_target.as_deref().or(combo_target.as_deref());
+                    let (cmds, failed, dur, err) =
+                        run_specs_recorded(wt_root, &specs, effective_target);
+                    if let Some(ref st) = shard_target {
+                        let _ = fs::remove_dir_all(st);
+                    }
+                    cell_recorded.extend(cmds);
+                    shard_durations.push(dur);
+                    if failed && err.is_none() {
+                        any_failed = true;
+                    }
+                    if cell_err.is_none() {
+                        cell_err = err;
+                    }
+                }
 
-            for shard in &shard_plan.shards {
-                if shard.tests.is_empty() {
-                    shard_durations.push(0);
-                    continue;
-                }
-                let specs = build_workspace_specs(
-                    req.adapters,
-                    &workspaces,
-                    &shard.tests,
-                    &all_tests,
-                    &build_opts,
-                    req.config,
-                )?;
-                let (cmds, failed, dur, err) = run_specs_recorded(req.repo_root, wt_root, &specs);
-                all_recorded.extend(cmds);
-                shard_durations.push(dur);
-                if failed && err.is_none() {
-                    any_failed = true;
-                }
-                if first_err.is_none() {
-                    first_err = err;
-                }
-            }
-
-            let max_shard_ms = shard_durations.iter().copied().max().unwrap_or(0);
-            let sum_shard_ms: u64 = shard_durations.iter().copied().sum();
-            let live_skew = compute_live_skew(&shard_durations);
-            let recall_pct = if base_err.is_some() {
-                None
-            } else if base_failed {
-                Some(if any_failed { 100.0 } else { 0.0 })
+                let max_shard_ms = shard_durations.iter().copied().max().unwrap_or(0);
+                let sum_shard_ms: u64 = shard_durations.iter().copied().sum();
+                let skew = compute_live_skew(&shard_durations);
+                (
+                    shard_plan.chosen_shards,
+                    shard_plan.split_boulder_files,
+                    skew,
+                    max_shard_ms,
+                    sum_shard_ms,
+                    any_failed,
+                )
             } else {
-                Some(100.0)
+                let test_specs = if use_tia {
+                    tia_plan.commands.clone()
+                } else {
+                    baseline_test_specs.clone()
+                };
+                let (cmds, failed, dur, err) =
+                    run_specs_recorded(wt_root, &test_specs, combo_target.as_deref());
+                cell_recorded.extend(cmds);
+                if cell_err.is_none() {
+                    cell_err = err;
+                }
+                (1, Vec::new(), 1.0, dur, dur, failed && cell_err.is_none())
             };
 
-            cells.insert(
-                combo.name.clone(),
-                MatrixCellResult {
-                    combo: combo.name.clone(),
-                    selected_tests: selected_tests.len(),
-                    total_tests,
-                    reduction_pct,
-                    selection_mode: if use_tia { Some(tia_plan.mode) } else { None },
-                    fallback_reasons: if use_tia {
-                        tia_plan.fallback_reasons.clone()
-                    } else {
-                        Vec::new()
-                    },
-                    analysis_ms: if use_tia { tia_plan.analysis_ms } else { 0 },
-                    cache_hit: use_tia && tia_plan.cache_hit,
-                    cache_delta_files: if use_tia {
-                        tia_plan.cache_delta_files
-                    } else {
-                        0
-                    },
-                    cache_bytes: if use_tia { cache_bytes } else { None },
-                    coverage_hits: if use_tia { tia_plan.coverage_hits } else { 0 },
-                    chosen_shards: shard_plan.chosen_shards,
-                    split_boulder_files: shard_plan.split_boulder_files,
-                    predicted_skew_ratio: live_skew,
-                    wall_clock_ms: max_shard_ms.saturating_add(if use_tia {
-                        tia_plan.analysis_ms
-                    } else {
-                        0
-                    }),
-                    compute_ms: sum_shard_ms,
-                    baseline_failed: base_failed,
-                    combo_failed: any_failed,
-                    recall_pct,
-                    commands_executed: all_recorded,
-                    planned_commands: Vec::new(),
-                    error: first_err,
-                },
-            );
-        } else {
-            // `tia` alone
-            let (cmds, failed, dur, err) =
-                run_specs_recorded(req.repo_root, wt_root, &tia_plan.commands);
-            let combo_failed = failed && err.is_none();
-            let recall_pct = if base_err.is_some() {
-                None
-            } else if base_failed {
-                Some(if combo_failed { 100.0 } else { 0.0 })
-            } else {
-                Some(100.0)
-            };
-            cells.insert(
-                combo.name.clone(),
-                MatrixCellResult {
-                    combo: combo.name.clone(),
-                    selected_tests: selected_tests.len(),
-                    total_tests,
-                    reduction_pct,
-                    selection_mode: Some(tia_plan.mode),
-                    fallback_reasons: tia_plan.fallback_reasons.clone(),
-                    analysis_ms: tia_plan.analysis_ms,
-                    cache_hit: tia_plan.cache_hit,
-                    cache_delta_files: tia_plan.cache_delta_files,
-                    cache_bytes,
-                    coverage_hits: tia_plan.coverage_hits,
-                    chosen_shards: 1,
-                    split_boulder_files: Vec::new(),
-                    predicted_skew_ratio: 1.0,
-                    wall_clock_ms: dur.saturating_add(tia_plan.analysis_ms),
-                    compute_ms: dur,
-                    baseline_failed: base_failed,
-                    combo_failed,
-                    recall_pct,
-                    commands_executed: cmds,
-                    planned_commands: Vec::new(),
-                    error: err,
-                },
-            );
+        if let Some(ref dir) = combo_target {
+            let _ = fs::remove_dir_all(dir);
         }
+
+        let combo_failed = build_failed || test_failed;
+        let recall_pct = if base_err.is_some() {
+            None
+        } else if base_failed {
+            Some(if combo_failed { 100.0 } else { 0.0 })
+        } else {
+            Some(100.0)
+        };
+
+        let total_wall = build_wall_ms
+            .saturating_add(test_wall_ms)
+            .saturating_add(analysis_ms);
+        let total_compute = build_wall_ms.saturating_add(test_compute_ms);
+
+        let fallback_reasons = if use_tia {
+            tia_plan.fallback_reasons.clone()
+        } else if use_scope && let Some(ref sp) = scope_plan {
+            sp.fallback_reasons.clone()
+        } else {
+            Vec::new()
+        };
+
+        cells.insert(
+            combo.name.clone(),
+            MatrixCellResult {
+                combo: combo.name.clone(),
+                selected_tests: selected_tests.len(),
+                total_tests,
+                reduction_pct,
+                selection_mode: if use_tia { Some(tia_plan.mode) } else { None },
+                scope_mode,
+                affected_packages,
+                total_packages,
+                package_reduction_pct,
+                should_run_ci,
+                fallback_reasons,
+                analysis_ms,
+                cache_hit: (use_tia && tia_plan.cache_hit)
+                    || (!use_tia && use_scope && scope_plan.as_ref().is_some_and(|s| s.cache_hit)),
+                cache_delta_files: if use_tia {
+                    tia_plan.cache_delta_files
+                } else if use_scope {
+                    scope_plan
+                        .as_ref()
+                        .map(|s| s.cache_delta_files)
+                        .unwrap_or(0)
+                } else {
+                    0
+                },
+                cache_bytes: if use_tia || use_scope {
+                    cache_bytes
+                } else {
+                    None
+                },
+                coverage_hits: if use_tia { tia_plan.coverage_hits } else { 0 },
+                chosen_shards,
+                split_boulder_files: split_boulders,
+                predicted_skew_ratio: Some(live_skew),
+                wall_clock_ms: Some(total_wall),
+                compute_ms: Some(total_compute),
+                baseline_failed: base_failed,
+                combo_failed,
+                recall_pct,
+                commands_executed: cell_recorded,
+                planned_commands: Vec::new(),
+                active_modules: Vec::new(),
+                decision_summary: None,
+                decision_ms: None,
+                error: cell_err,
+            },
+        );
     }
 
     Ok(PrMatrixRecord {
@@ -691,28 +1003,79 @@ fn evaluate_pr_exec(
     })
 }
 
+/// Seeds per-test durations in `store` from real measured baseline command durations per package
+/// so `--mode exec` sharding packs real heavy vs lightweight packages instead of uniform defaults.
+fn seed_timings_from_baseline(
+    store: &mut TimingStore,
+    base_cmds: &[RecordedCommand],
+    all_tests: &[TestUnit],
+) {
+    let mut pkg_ms: BTreeMap<(&str, &str), u64> = BTreeMap::new();
+    for cmd in base_cmds {
+        // Skip build-only `cargo check` / `go build` commands when seeding test durations.
+        let is_build_cmd = cmd
+            .args
+            .first()
+            .is_some_and(|a| a == "check" || a == "build");
+        if is_build_cmd {
+            continue;
+        }
+        *pkg_ms
+            .entry((cmd.adapter_id.as_str(), cmd.package_id.as_str()))
+            .or_insert(0) += cmd.duration_ms;
+    }
+
+    let mut tests_per_pkg: BTreeMap<(&str, &str), Vec<&TestUnit>> = BTreeMap::new();
+    for t in all_tests {
+        tests_per_pkg
+            .entry((t.adapter.as_str(), t.package.as_str()))
+            .or_default()
+            .push(t);
+    }
+
+    let mut obs = Vec::new();
+    for ((adapter, pkg), dur_ms) in pkg_ms {
+        if let Some(tests) = tests_per_pkg.get(&(adapter, pkg))
+            && !tests.is_empty()
+        {
+            let per_test = (dur_ms / tests.len() as u64).max(10);
+            for t in tests {
+                obs.push(TimingRecord {
+                    test_name: t.id.as_str().to_owned(),
+                    classname: Some(t.file.as_str().to_owned()),
+                    duration_ms: per_test,
+                    failed: false,
+                });
+            }
+        }
+    }
+    if !obs.is_empty() {
+        store.ingest(&obs);
+    }
+}
+
 fn aggregate_summaries(
-    combos: &[ModuleCombo],
+    target_names: &[String],
     prs: &[PrMatrixRecord],
     mode: MatrixMode,
 ) -> Vec<MatrixRowSummary> {
     let baseline_walls: Vec<u64> = prs
         .iter()
-        .filter_map(|p| p.cells.get("baseline").map(|c| c.wall_clock_ms))
+        .filter_map(|p| p.cells.get("baseline").and_then(|c| c.wall_clock_ms))
         .collect();
     let baseline_computes: Vec<u64> = prs
         .iter()
-        .filter_map(|p| p.cells.get("baseline").map(|c| c.compute_ms))
+        .filter_map(|p| p.cells.get("baseline").and_then(|c| c.compute_ms))
         .collect();
-    let base_med_wall = median_u64(&baseline_walls);
-    let base_mean_wall = mean_u64(&baseline_walls);
-    let base_mean_compute = mean_u64(&baseline_computes);
+    let base_med_wall = (!baseline_walls.is_empty()).then(|| median_u64(&baseline_walls));
+    let base_mean_wall = (!baseline_walls.is_empty()).then(|| mean_u64(&baseline_walls));
+    let base_mean_compute = (!baseline_computes.is_empty()).then(|| mean_u64(&baseline_computes));
 
-    let mut rows = Vec::with_capacity(combos.len());
-    for combo in combos {
+    let mut rows = Vec::with_capacity(target_names.len());
+    for target_name in target_names {
         let cells: Vec<&MatrixCellResult> = prs
             .iter()
-            .filter_map(|p| p.cells.get(&combo.name))
+            .filter_map(|p| p.cells.get(target_name))
             .collect();
         let n = cells.len();
         if n == 0 {
@@ -731,6 +1094,40 @@ fn aggregate_summaries(
             selected_cells.iter().map(|c| c.reduction_pct).sum::<f64>()
                 / selected_cells.len() as f64
         };
+
+        let pkg_red_vals: Vec<f64> = cells
+            .iter()
+            .filter_map(|c| c.package_reduction_pct)
+            .collect();
+        let avg_package_reduction_pct = if pkg_red_vals.is_empty() {
+            None
+        } else {
+            Some(round1(
+                pkg_red_vals.iter().sum::<f64>() / pkg_red_vals.len() as f64,
+            ))
+        };
+
+        let run_ci_vals: Vec<bool> = cells.iter().filter_map(|c| c.should_run_ci).collect();
+        let skippable_pr_rate_pct = if run_ci_vals.is_empty() {
+            None
+        } else {
+            let skippable = run_ci_vals.iter().filter(|&&r| !r).count();
+            Some(round1(
+                (skippable as f64 / run_ci_vals.len() as f64) * 100.0,
+            ))
+        };
+
+        let scope_mode_vals: Vec<ScopeMode> = cells.iter().filter_map(|c| c.scope_mode).collect();
+        let scope_fallback_rate_pct = if scope_mode_vals.is_empty() {
+            None
+        } else {
+            let fb = scope_mode_vals
+                .iter()
+                .filter(|&&m| m == ScopeMode::FullFallback)
+                .count();
+            Some(round1((fb as f64 / scope_mode_vals.len() as f64) * 100.0))
+        };
+
         let full_fb_count = cells
             .iter()
             .filter(|c| c.selection_mode == Some(SelectionMode::FullFallback))
@@ -744,32 +1141,42 @@ fn aggregate_summaries(
         let error_count = cells.iter().filter(|c| c.error.is_some()).count();
 
         let analysis_vals: Vec<u64> = cells.iter().map(|c| c.analysis_ms).collect();
-        let wall_vals: Vec<u64> = cells.iter().map(|c| c.wall_clock_ms).collect();
-        let compute_vals: Vec<u64> = cells.iter().map(|c| c.compute_ms).collect();
         let med_analysis = median_u64(&analysis_vals);
-        let med_wall = median_u64(&wall_vals);
-        let avg_wall = mean_u64(&wall_vals);
-        let med_compute = median_u64(&compute_vals);
-        let avg_compute = mean_u64(&compute_vals);
 
-        let wall_speedup = if avg_wall == 0 || base_mean_wall == 0 {
-            if med_wall == 0 || base_med_wall == 0 {
-                1.0
-            } else {
-                round2(base_med_wall as f64 / med_wall as f64)
+        let wall_vals: Vec<u64> = cells.iter().filter_map(|c| c.wall_clock_ms).collect();
+        let compute_vals: Vec<u64> = cells.iter().filter_map(|c| c.compute_ms).collect();
+        let skew_vals: Vec<f64> = cells
+            .iter()
+            .filter_map(|c| c.predicted_skew_ratio)
+            .collect();
+
+        let med_wall = (!wall_vals.is_empty()).then(|| median_u64(&wall_vals));
+        let avg_wall = (!wall_vals.is_empty()).then(|| mean_u64(&wall_vals));
+        let med_compute = (!compute_vals.is_empty()).then(|| median_u64(&compute_vals));
+        let avg_compute = (!compute_vals.is_empty()).then(|| mean_u64(&compute_vals));
+
+        let wall_speedup = match (avg_wall, base_mean_wall, med_wall, base_med_wall) {
+            (Some(aw), Some(bw), _, _) if aw > 0 && bw > 0 => Some(round2(bw as f64 / aw as f64)),
+            (_, _, Some(mw), Some(bmw)) if mw > 0 && bmw > 0 => {
+                Some(round2(bmw as f64 / mw as f64))
             }
-        } else {
-            round2(base_mean_wall as f64 / avg_wall as f64)
+            (Some(_), Some(_), _, _) => Some(1.0),
+            _ => None,
         };
-        let compute_saved = if base_mean_compute == 0 {
-            0.0
-        } else {
-            round1(
-                ((base_mean_compute as f64 - avg_compute as f64) / base_mean_compute as f64)
-                    * 100.0,
-            )
+        let compute_saved = match (avg_compute, base_mean_compute) {
+            (Some(ac), Some(bc)) if bc > 0 => {
+                Some(round1(((bc as f64 - ac as f64) / bc as f64) * 100.0))
+            }
+            (Some(_), Some(_)) => Some(0.0),
+            _ => None,
         };
-        let avg_skew = round2(cells.iter().map(|c| c.predicted_skew_ratio).sum::<f64>() / n as f64);
+        let avg_skew = if skew_vals.is_empty() {
+            None
+        } else {
+            Some(round2(
+                skew_vals.iter().sum::<f64>() / skew_vals.len() as f64,
+            ))
+        };
 
         let failing_total = cells.iter().filter(|c| c.baseline_failed).count();
         let failing_caught = cells
@@ -795,17 +1202,25 @@ fn aggregate_summaries(
             None
         };
 
-        // Strict safety disqualification invariant: <100% live failure recall, <100% replay
-        // co-edited test recall, or any runner/adapter error immediately disqualifies a combo.
+        let unexpected_failures = cells
+            .iter()
+            .filter(|c| !c.baseline_failed && c.combo_failed)
+            .count();
+
         let mut disqualified = false;
         let mut disqualification_reason = None;
-        if combo.name != "baseline" {
+        if target_name != "baseline" {
             if let Some(recall) = failing_pr_recall_pct
                 && recall < 100.0
             {
                 disqualified = true;
                 disqualification_reason = Some(format!(
                     "missed failing PR(s): {failing_caught}/{failing_total} caught ({recall:.1}%)"
+                ));
+            } else if mode == MatrixMode::Exec && unexpected_failures > 0 {
+                disqualified = true;
+                disqualification_reason = Some(format!(
+                    "failed {unexpected_failures} PR(s) that baseline passed"
                 ));
             } else if let Some(coed) = coedited_recall_pct
                 && coed < 100.0
@@ -820,7 +1235,7 @@ fn aggregate_summaries(
         }
 
         rows.push(MatrixRowSummary {
-            combo: combo.name.clone(),
+            combo: target_name.clone(),
             prs_evaluated: n,
             failing_prs_total: failing_total,
             failing_prs_caught: failing_caught,
@@ -828,6 +1243,9 @@ fn aggregate_summaries(
             coedited_recall_pct,
             avg_reduction_pct: round1(avg_reduction),
             selected_only_reduction_pct: round1(selected_only_reduction),
+            avg_package_reduction_pct,
+            skippable_pr_rate_pct,
+            scope_fallback_rate_pct,
             full_fallback_rate_pct: round1((full_fb_count as f64 / n as f64) * 100.0),
             package_fallback_rate_pct: round1((pkg_fb_count as f64 / n as f64) * 100.0),
             median_analysis_ms: med_analysis,
@@ -848,24 +1266,22 @@ fn aggregate_summaries(
     rows
 }
 
-fn compute_coedited_test_recall(plan: &SelectionPlan, all_tests: &[TestUnit]) -> Option<f64> {
+pub(crate) fn compute_coedited_test_recall(
+    plan: &SelectionPlan,
+    all_tests: &[TestUnit],
+) -> Option<f64> {
     if plan.mode == SelectionMode::FullFallback {
         return Some(100.0);
     }
     let no_op_set: BTreeSet<&str> = plan.no_op_files.iter().map(|p| p.as_str()).collect();
     let known_test_files: BTreeSet<&str> = all_tests.iter().map(|t| t.file.as_str()).collect();
 
-    // If the repo discovered zero tests at all, fall back to filename heuristics so a broken
-    // adapter discovery gap is loudly caught and disqualified rather than silently skipped.
     let edited_test_files: Vec<&RepoRelPath> = if known_test_files.is_empty() {
         plan.changed_files
             .iter()
             .filter(|p| is_likely_test_path(p.as_str()) && !no_op_set.contains(p.as_str()))
             .collect()
     } else {
-        // Intersect strictly with actual runnable test files present at `head_rev` (excluding
-        // deleted files, snapshots, fixtures, release `package.json` bumps, Go benchmark/helper-
-        // only `*_test.go` files, and AST-verified comment/whitespace-only no-op edits).
         plan.changed_files
             .iter()
             .filter(|p| known_test_files.contains(p.as_str()) && !no_op_set.contains(p.as_str()))
@@ -898,24 +1314,6 @@ fn is_likely_test_path(path: &str) -> bool {
         || path.contains("/tests/")
 }
 
-fn project_amdahl_wall_and_compute_ms(
-    baseline_wall_seconds: f64,
-    reduction_pct: f64,
-    shards: usize,
-    skew_ratio: f64,
-    boot_overhead_ms: u64,
-) -> (u64, u64) {
-    let total_ms = baseline_wall_seconds * 1000.0;
-    let fixed_ms = (total_ms * (1.0 - DEFAULT_AMDAHL_TEST_SHARE)).max(boot_overhead_ms as f64);
-    let test_ms = (total_ms - fixed_ms).max(0.0);
-    let kept_frac = (1.0 - (reduction_pct / 100.0)).clamp(0.0, 1.0);
-    let total_kept_test_ms = test_ms * kept_frac;
-    let per_shard_test_ms = (total_kept_test_ms / shards.max(1) as f64) * skew_ratio.max(1.0);
-    let wall_ms = (fixed_ms + per_shard_test_ms).round() as u64;
-    let compute_ms = (fixed_ms * shards.max(1) as f64 + total_kept_test_ms).round() as u64;
-    (wall_ms, compute_ms)
-}
-
 fn detect_workspaces(
     repo_root: &Path,
     adapters: &[&dyn LanguageAdapter],
@@ -941,7 +1339,28 @@ fn detect_workspaces(
     Ok(workspaces)
 }
 
-fn build_workspace_specs(
+fn build_all_workspace_scope_specs(
+    adapters: &[&dyn LanguageAdapter],
+    workspaces: &[AdapterMatch],
+    target: ScopeTarget,
+    config: &CutlineConfig,
+) -> Result<Vec<ExecSpec>, MatrixError> {
+    let mut specs = Vec::new();
+    for ws in workspaces {
+        let Some(&adapter) = adapters.iter().find(|a| a.id() == ws.adapter_id) else {
+            continue;
+        };
+        let built = adapter
+            .build_scope_commands(ws, target, &[], &[], true, config)
+            .map_err(|e| {
+                MatrixError::Adapter(format!("scope command build for {}: {e}", ws.package_id))
+            })?;
+        specs.extend(built);
+    }
+    Ok(coalesce_scope_specs(specs))
+}
+
+pub(crate) fn build_workspace_specs(
     adapters: &[&dyn LanguageAdapter],
     workspaces: &[AdapterMatch],
     selected_tests: &[TestUnit],
@@ -974,83 +1393,10 @@ fn build_workspace_specs(
             })?;
         specs.extend(built);
     }
-    Ok(specs)
+    Ok(coalesce_scope_specs(specs))
 }
 
-fn run_specs_recorded(
-    origin_repo_root: &Path,
-    worktree_root: &Path,
-    specs: &[ExecSpec],
-) -> (Vec<RecordedCommand>, bool, u64, Option<String>) {
-    let mut recorded = Vec::with_capacity(specs.len());
-    let mut total_ms = 0u64;
-    let mut any_failed = false;
-    let shared_cargo_target = if std::env::var_os("CARGO_TARGET_DIR").is_none()
-        && origin_repo_root.join("target").is_dir()
-    {
-        Some(origin_repo_root.join("target"))
-    } else {
-        None
-    };
-
-    for spec in specs {
-        let cwd = if spec.working_dir.is_root_marker() {
-            worktree_root.to_path_buf()
-        } else {
-            worktree_root.join(spec.working_dir.to_path_buf())
-        };
-        let started = Instant::now();
-        let mut cmd = Command::new(&spec.program);
-        cmd.current_dir(&cwd)
-            .args(&spec.args)
-            .envs(&spec.env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if spec.program == "cargo"
-            && let Some(ref target_dir) = shared_cargo_target
-        {
-            cmd.env("CARGO_TARGET_DIR", target_dir);
-        }
-        let status = cmd.status();
-        let dur_ms = started.elapsed().as_millis() as u64;
-        total_ms = total_ms.saturating_add(dur_ms);
-
-        match status {
-            Ok(st) => {
-                let code = st.code().unwrap_or(1);
-                if !st.success() {
-                    any_failed = true;
-                }
-                recorded.push(RecordedCommand {
-                    adapter_id: spec.adapter_id.clone(),
-                    package_id: spec.package_id.as_str().to_owned(),
-                    working_dir: spec.working_dir.as_str().to_owned(),
-                    program: spec.program.clone(),
-                    args: spec.args.clone(),
-                    exit_code: code,
-                    duration_ms: dur_ms,
-                });
-            }
-            Err(err) => {
-                return (
-                    recorded,
-                    true,
-                    total_ms,
-                    Some(format!(
-                        "failed spawning '{}' in {}: {err}",
-                        spec.program,
-                        cwd.display()
-                    )),
-                );
-            }
-        }
-    }
-
-    (recorded, any_failed, total_ms, None)
-}
-
-fn compute_live_skew(durations: &[u64]) -> f64 {
+pub(crate) fn compute_live_skew(durations: &[u64]) -> f64 {
     let mut vals: Vec<u64> = durations.iter().copied().filter(|&d| d > 0).collect();
     if vals.len() <= 1 {
         return 1.0;
@@ -1086,66 +1432,99 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-/// RAII guard for an isolated detached git worktree used by `--mode exec`.
-struct WorktreeGuard {
-    repo_root: PathBuf,
-    _tempdir: tempfile::TempDir,
-    wt_path: PathBuf,
-}
-
-impl WorktreeGuard {
-    fn create(repo_root: &Path, commit_sha: &str) -> Result<Self, MatrixError> {
-        let tempdir = tempfile::tempdir()
-            .map_err(|e| MatrixError::Worktree(format!("failed creating tempdir: {e}")))?;
-        let wt_path = tempdir.path().join("wt");
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(repo_root)
-            .args(["worktree", "add", "--detach"])
-            .arg(&wt_path)
-            .arg(commit_sha)
-            .output()
-            .map_err(|e| MatrixError::Worktree(format!("failed running git worktree add: {e}")))?;
-        if !out.status.success() {
-            return Err(MatrixError::Worktree(format!(
-                "git worktree add failed for {commit_sha}: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-        Ok(Self {
-            repo_root: repo_root.to_path_buf(),
-            _tempdir: tempdir,
-            wt_path,
-        })
-    }
-
-    fn path(&self) -> &Path {
-        &self.wt_path
-    }
-}
-
-impl Drop for WorktreeGuard {
-    fn drop(&mut self) {
-        let _ = Command::new("git")
-            .arg("-C")
-            .arg(&self.repo_root)
-            .args(["worktree", "remove", "--force"])
-            .arg(&self.wt_path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn builds_canonical_2k_power_set() {
-        let combos = build_power_set(&[MatrixModule::Shard, MatrixModule::Tia]);
+    fn builds_canonical_2_cubed_power_set() {
+        let combos =
+            build_power_set(&[MatrixModule::Shard, MatrixModule::Tia, MatrixModule::Scope]);
         let names: Vec<&str> = combos.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, vec!["baseline", "tia", "shard", "tia+shard"]);
+        assert_eq!(
+            names,
+            vec![
+                "baseline",
+                "scope",
+                "tia",
+                "scope+tia",
+                "shard",
+                "scope+shard",
+                "tia+shard",
+                "scope+tia+shard"
+            ]
+        );
+    }
+
+    /// Guarded Honesty Invariant: StaticOnly replay summaries MUST emit `None` for wall-clock,
+    /// compute, speedup, and shard skew (never fabricating synthetic Amdahl timings or 1.00x skew).
+    #[test]
+    fn replay_summary_keeps_all_wall_clock_and_skew_fields_strictly_none() {
+        let combos = build_power_set(&[MatrixModule::Scope, MatrixModule::Tia]);
+        let mut cells = BTreeMap::new();
+        for combo in &combos {
+            cells.insert(
+                combo.name.clone(),
+                MatrixCellResult {
+                    combo: combo.name.clone(),
+                    selected_tests: if combo.has(MatrixModule::Tia) { 2 } else { 10 },
+                    total_tests: 10,
+                    reduction_pct: if combo.has(MatrixModule::Tia) {
+                        80.0
+                    } else {
+                        0.0
+                    },
+                    selection_mode: combo
+                        .has(MatrixModule::Tia)
+                        .then_some(SelectionMode::Selected),
+                    scope_mode: combo.has(MatrixModule::Scope).then_some(ScopeMode::Scoped),
+                    affected_packages: combo.has(MatrixModule::Scope).then_some(1),
+                    total_packages: 4,
+                    package_reduction_pct: combo.has(MatrixModule::Scope).then_some(75.0),
+                    should_run_ci: combo.has(MatrixModule::Scope).then_some(true),
+                    fallback_reasons: Vec::new(),
+                    analysis_ms: 40,
+                    cache_hit: true,
+                    cache_delta_files: 1,
+                    cache_bytes: Some(2048),
+                    coverage_hits: 0,
+                    chosen_shards: 1,
+                    split_boulder_files: Vec::new(),
+                    predicted_skew_ratio: None,
+                    wall_clock_ms: None,
+                    compute_ms: None,
+                    baseline_failed: false,
+                    combo_failed: false,
+                    recall_pct: Some(100.0),
+                    commands_executed: Vec::new(),
+                    planned_commands: Vec::new(),
+                    active_modules: Vec::new(),
+                    decision_summary: None,
+                    decision_ms: None,
+                    error: None,
+                },
+            );
+        }
+        let prs = vec![PrMatrixRecord {
+            base_sha: "aaa".to_owned(),
+            head_sha: "bbb".to_owned(),
+            label: "replay PR".to_owned(),
+            changed_files_count: 1,
+            cells,
+        }];
+        let names: Vec<String> = combos.iter().map(|c| c.name.clone()).collect();
+        let summaries = aggregate_summaries(&names, &prs, MatrixMode::Replay);
+        for row in &summaries {
+            assert_eq!(row.median_wall_clock_ms, None);
+            assert_eq!(row.mean_wall_clock_ms, None);
+            assert_eq!(row.median_compute_ms, None);
+            assert_eq!(row.mean_compute_ms, None);
+            assert_eq!(row.wall_clock_speedup_vs_baseline, None);
+            assert_eq!(row.compute_saved_pct, None);
+            assert_eq!(row.avg_skew_ratio, None);
+        }
+        let scope_row = summaries.iter().find(|r| r.combo == "scope").unwrap();
+        assert_eq!(scope_row.avg_package_reduction_pct, Some(75.0));
     }
 
     #[test]
@@ -1160,6 +1539,11 @@ mod tests {
                 total_tests: 10,
                 reduction_pct: 0.0,
                 selection_mode: None,
+                scope_mode: None,
+                affected_packages: None,
+                total_packages: 1,
+                package_reduction_pct: None,
+                should_run_ci: None,
                 fallback_reasons: Vec::new(),
                 analysis_ms: 0,
                 cache_hit: false,
@@ -1168,18 +1552,20 @@ mod tests {
                 coverage_hits: 0,
                 chosen_shards: 1,
                 split_boulder_files: Vec::new(),
-                predicted_skew_ratio: 1.0,
-                wall_clock_ms: 10_000,
-                compute_ms: 10_000,
+                predicted_skew_ratio: Some(1.0),
+                wall_clock_ms: Some(10_000),
+                compute_ms: Some(10_000),
                 baseline_failed: true,
                 combo_failed: true,
                 recall_pct: Some(100.0),
                 commands_executed: Vec::new(),
                 planned_commands: Vec::new(),
+                active_modules: Vec::new(),
+                decision_summary: None,
+                decision_ms: None,
                 error: None,
             },
         );
-        // Buggy TIA exited 0 (combo_failed = false) even though baseline failed!
         cells.insert(
             "tia".to_owned(),
             MatrixCellResult {
@@ -1188,6 +1574,11 @@ mod tests {
                 total_tests: 10,
                 reduction_pct: 90.0,
                 selection_mode: Some(SelectionMode::Selected),
+                scope_mode: None,
+                affected_packages: None,
+                total_packages: 1,
+                package_reduction_pct: None,
+                should_run_ci: None,
                 fallback_reasons: Vec::new(),
                 analysis_ms: 50,
                 cache_hit: true,
@@ -1196,14 +1587,17 @@ mod tests {
                 coverage_hits: 0,
                 chosen_shards: 1,
                 split_boulder_files: Vec::new(),
-                predicted_skew_ratio: 1.0,
-                wall_clock_ms: 500,
-                compute_ms: 500,
+                predicted_skew_ratio: Some(1.0),
+                wall_clock_ms: Some(500),
+                compute_ms: Some(500),
                 baseline_failed: true,
                 combo_failed: false,
                 recall_pct: Some(0.0),
                 commands_executed: Vec::new(),
                 planned_commands: Vec::new(),
+                active_modules: Vec::new(),
+                decision_summary: None,
+                decision_ms: None,
                 error: None,
             },
         );
@@ -1214,76 +1608,106 @@ mod tests {
             changed_files_count: 1,
             cells,
         }];
-        let summaries = aggregate_summaries(&combos, &prs, MatrixMode::Exec);
+        let names: Vec<String> = combos.iter().map(|c| c.name.clone()).collect();
+        let summaries = aggregate_summaries(&names, &prs, MatrixMode::Exec);
         let tia_row = summaries.iter().find(|r| r.combo == "tia").unwrap();
         assert!(tia_row.disqualified);
         assert_eq!(tia_row.failing_pr_recall_pct, Some(0.0));
     }
 
-    // Guards against false co-edited recall disqualifications on snapshots, release manifests,
-    // and comment-only test edits while still catching real missed runnable tests.
+    /// Guarded invariant: a combo that fails a PR the baseline passed MUST be disqualified
+    /// (preventing a fast-failing broken strategy from winning `safe_winner`).
     #[test]
-    fn coedited_recall_filters_non_runnable_and_noop_files_while_catching_real_misses() {
-        use cutline_core::identifiers::{PackageId, TestId};
-
-        let real_test_file = RepoRelPath::parse("tests/auth.spec.ts").unwrap();
-        let noop_test_file = RepoRelPath::parse("tests/noop.spec.ts").unwrap();
-        let snap_file = RepoRelPath::parse("tests/snapshots/a.snap").unwrap();
-        let pkg_file = RepoRelPath::parse("packages/tests/package.json").unwrap();
-
-        let all_tests = vec![
-            TestUnit {
-                id: TestId::new("ts", &real_test_file, "logs in"),
-                adapter: "ts".to_owned(),
-                package: PackageId::new("app"),
-                file: real_test_file.clone(),
-                symbol_name: None,
-                filter_token: "logs in".to_owned(),
+    fn disqualifies_combo_that_fails_a_passing_baseline_pr() {
+        let combos = build_power_set(&[MatrixModule::Scope]);
+        let mut cells = BTreeMap::new();
+        cells.insert(
+            "baseline".to_owned(),
+            MatrixCellResult {
+                combo: "baseline".to_owned(),
+                selected_tests: 10,
+                total_tests: 10,
+                reduction_pct: 0.0,
+                selection_mode: None,
+                scope_mode: None,
+                affected_packages: None,
+                total_packages: 2,
+                package_reduction_pct: None,
+                should_run_ci: None,
+                fallback_reasons: Vec::new(),
+                analysis_ms: 0,
+                cache_hit: false,
+                cache_delta_files: 0,
+                cache_bytes: None,
+                coverage_hits: 0,
+                chosen_shards: 1,
+                split_boulder_files: Vec::new(),
+                predicted_skew_ratio: Some(1.0),
+                wall_clock_ms: Some(10_000),
+                compute_ms: Some(10_000),
+                baseline_failed: false,
+                combo_failed: false,
+                recall_pct: Some(100.0),
+                commands_executed: Vec::new(),
+                planned_commands: Vec::new(),
+                active_modules: Vec::new(),
+                decision_summary: None,
+                decision_ms: None,
+                error: None,
             },
-            TestUnit {
-                id: TestId::new("ts", &noop_test_file, "noop"),
-                adapter: "ts".to_owned(),
-                package: PackageId::new("app"),
-                file: noop_test_file.clone(),
-                symbol_name: None,
-                filter_token: "noop".to_owned(),
+        );
+        cells.insert(
+            "scope".to_owned(),
+            MatrixCellResult {
+                combo: "scope".to_owned(),
+                selected_tests: 10,
+                total_tests: 10,
+                reduction_pct: 0.0,
+                selection_mode: None,
+                scope_mode: Some(ScopeMode::Scoped),
+                affected_packages: Some(1),
+                total_packages: 2,
+                package_reduction_pct: Some(50.0),
+                should_run_ci: Some(true),
+                fallback_reasons: Vec::new(),
+                analysis_ms: 20,
+                cache_hit: true,
+                cache_delta_files: 1,
+                cache_bytes: Some(1024),
+                coverage_hits: 0,
+                chosen_shards: 1,
+                split_boulder_files: Vec::new(),
+                predicted_skew_ratio: Some(1.0),
+                wall_clock_ms: Some(50),
+                compute_ms: Some(50),
+                baseline_failed: false,
+                combo_failed: true,
+                recall_pct: Some(100.0),
+                commands_executed: Vec::new(),
+                planned_commands: Vec::new(),
+                active_modules: Vec::new(),
+                decision_summary: None,
+                decision_ms: None,
+                error: None,
             },
-        ];
-
-        let plan = SelectionPlan {
-            schema_version: 1,
-            base_rev: "a".to_owned(),
-            head_rev: "b".to_owned(),
-            mode: SelectionMode::Selected,
-            fallback_reasons: Vec::new(),
-            fallback_packages: Vec::new(),
-            changed_files: vec![
-                real_test_file.clone(),
-                noop_test_file.clone(),
-                snap_file,
-                pkg_file,
-            ],
-            no_op_files: vec![noop_test_file],
-            changed_symbols: Vec::new(),
-            selected_tests: vec![all_tests[0].clone()],
-            total_discovered_tests: 2,
-            skipped_tests: 1,
-            reduction_pct: 50.0,
-            analysis_ms: 10,
-            cache_hit: true,
-            cache_delta_files: 1,
-            coverage_hits: 0,
-            traces: Vec::new(),
-            commands: Vec::new(),
-        };
-        assert_eq!(compute_coedited_test_recall(&plan, &all_tests), Some(100.0));
-
-        // Missing the real semantically modified runnable test still scores 0.0%.
-        let mut missed_plan = plan;
-        missed_plan.selected_tests.clear();
-        assert_eq!(
-            compute_coedited_test_recall(&missed_plan, &all_tests),
-            Some(0.0)
+        );
+        let prs = vec![PrMatrixRecord {
+            base_sha: "aaa".to_owned(),
+            head_sha: "bbb".to_owned(),
+            label: "passing PR".to_owned(),
+            changed_files_count: 1,
+            cells,
+        }];
+        let names: Vec<String> = combos.iter().map(|c| c.name.clone()).collect();
+        let summaries = aggregate_summaries(&names, &prs, MatrixMode::Exec);
+        let scope_row = summaries.iter().find(|r| r.combo == "scope").unwrap();
+        assert!(scope_row.disqualified);
+        assert!(
+            scope_row
+                .disqualification_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("baseline passed")
         );
     }
 }

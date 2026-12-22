@@ -2,17 +2,23 @@ pub mod go_ast_extractor;
 pub mod go_command_builder;
 pub mod go_import_resolver;
 pub mod go_safety_rules;
+pub mod go_scope_and_lockfile;
 pub mod go_workspace;
 
 use crate::go_ast_extractor::extract_go_fragment;
 use crate::go_command_builder::build_go_test_commands;
+use crate::go_scope_and_lockfile::{
+    build_go_scope_commands, diff_go_sum, extract_go_workspace_deps,
+};
 use crate::go_workspace::detect_go_workspaces;
 use cutline_core::adapter_contract::{
-    AdapterError, AdapterMatch, CommandBuildOptions, ExecSpec, LanguageAdapter,
+    AdapterError, AdapterMatch, CommandBuildOptions, ExecSpec, LanguageAdapter, LockfileDiffOutcome,
 };
 use cutline_core::cutline_config::CutlineConfig;
-use cutline_core::graph_ir::{FileFragment, TestUnit};
+use cutline_core::graph_ir::{FileFragment, TestUnit, WorkspacePackageDeps};
 use cutline_core::identifiers::RepoRelPath;
+use cutline_core::optimise_plan::ProbeInjectionPoint;
+use cutline_core::scope_plan::ScopeTarget;
 use std::path::Path;
 
 pub struct GoAdapter;
@@ -57,6 +63,89 @@ impl LanguageAdapter for GoAdapter {
             options,
             config,
         )
+    }
+
+    fn extract_workspace_deps(
+        &self,
+        repo_root: &Path,
+        workspaces: &[AdapterMatch],
+    ) -> Result<Vec<WorkspacePackageDeps>, AdapterError> {
+        extract_go_workspace_deps(repo_root, workspaces)
+    }
+
+    fn diff_lockfile(
+        &self,
+        path: &RepoRelPath,
+        base_bytes: Option<&[u8]>,
+        head_bytes: Option<&[u8]>,
+    ) -> LockfileDiffOutcome {
+        diff_go_sum(path, base_bytes, head_bytes)
+    }
+
+    fn build_scope_commands(
+        &self,
+        workspace: &AdapterMatch,
+        target: ScopeTarget,
+        changed_files: &[RepoRelPath],
+        affected_files: &[RepoRelPath],
+        run_all: bool,
+        config: &CutlineConfig,
+    ) -> Result<Vec<ExecSpec>, AdapterError> {
+        build_go_scope_commands(
+            workspace,
+            target,
+            changed_files,
+            affected_files,
+            run_all,
+            config,
+        )
+    }
+
+    fn probe_injection_points(
+        &self,
+        path: &RepoRelPath,
+        source: &[u8],
+    ) -> Vec<ProbeInjectionPoint> {
+        let s = path.as_str();
+        if s.ends_with("_test.go") {
+            return Vec::new();
+        }
+        let mut parser = tree_sitter::Parser::new();
+        if parser
+            .set_language(&tree_sitter_go::LANGUAGE.into())
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let Some(tree) = parser.parse(source, None) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut stack = vec![tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if matches!(node.kind(), "function_declaration" | "method_declaration")
+                && let Some(body) = node.child_by_field_name("body")
+                && source.get(body.start_byte()) == Some(&b'{')
+            {
+                let sym = node
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(source).ok())
+                    .unwrap_or("func")
+                    .to_owned();
+                if sym != "init" {
+                    out.push(ProbeInjectionPoint {
+                        byte_offset: body.start_byte() + 1,
+                        snippet: " panic(\"cutline_probe\"); ".to_owned(),
+                        symbol_name: sym,
+                    });
+                }
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        out
     }
 }
 

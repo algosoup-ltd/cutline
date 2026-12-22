@@ -46,6 +46,7 @@ pub fn extract_ts_fragment(
             symbol_refs: Vec::new(),
             safety_triggers,
             parse_degraded: false,
+            parse_error_in_imports: false,
         });
     }
 
@@ -75,11 +76,13 @@ pub fn extract_ts_fragment(
             symbol_refs: Vec::new(),
             safety_triggers,
             parse_degraded: true,
+            parse_error_in_imports: true,
         });
     };
 
     let root = tree.root_node();
     let parse_degraded = root.has_error();
+    let parse_error_in_imports = parse_degraded && ts_has_import_region_error(root);
 
     let mut ctx = TsExtractCtx {
         repo_root,
@@ -129,6 +132,7 @@ pub fn extract_ts_fragment(
         symbol_refs: ctx.symbol_refs,
         safety_triggers,
         parse_degraded,
+        parse_error_in_imports,
     })
 }
 
@@ -713,11 +717,13 @@ fn extract_svelte_fragment(
             symbol_refs: Vec::new(),
             safety_triggers,
             parse_degraded: true,
+            parse_error_in_imports: true,
         });
     };
 
     let root = tree.root_node();
     let parse_degraded = root.has_error();
+    let parse_error_in_imports = parse_degraded && ts_has_import_region_error(root);
     let mut ctx = TsExtractCtx {
         repo_root,
         workspace,
@@ -781,7 +787,21 @@ fn extract_svelte_fragment(
         symbol_refs: ctx.symbol_refs,
         safety_triggers,
         parse_degraded,
+        parse_error_in_imports,
     })
+}
+
+fn ts_has_import_region_error(root: Node<'_>) -> bool {
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        if child.is_error() || child.is_missing() {
+            return true;
+        }
+        if matches!(child.kind(), "import_statement" | "export_statement") && child.has_error() {
+            return true;
+        }
+    }
+    false
 }
 
 fn split_svelte_scripts_and_markup(src: &str) -> (String, String) {

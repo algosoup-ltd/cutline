@@ -54,6 +54,7 @@ impl LanguageAdapter for GenericFallbackAdapter {
             symbol_refs: Vec::new(),
             safety_triggers: classify_unadapted_file(path, &workspace.package_id),
             parse_degraded: false,
+            parse_error_in_imports: false,
         })
     }
 

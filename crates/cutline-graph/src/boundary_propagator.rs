@@ -35,13 +35,19 @@ pub fn evaluate_boundaries(
                 } else {
                     outcome.extra_tainted_files.insert(fragment.path.clone());
                 }
-            } else {
+            } else if fragment.parse_error_in_imports {
+                // When import/export declarations themselves failed to parse, we cannot trust
+                // dependency edges -> fail closed to PackageFallback.
                 outcome.fallback_packages.insert(fragment.package.clone());
                 outcome
                     .package_fallback_reasons
                     .push(FallbackReason::ParseDegraded {
                         path: fragment.path.clone(),
                     });
+            } else {
+                // Top-level imports parsed cleanly; isolated body-level syntax quirk stays safely
+                // fail-closed at WholeFile taint (selecting every caller/importer of this file).
+                outcome.extra_tainted_files.insert(fragment.path.clone());
             }
         }
 
@@ -114,6 +120,11 @@ pub fn evaluate_boundaries(
 fn is_cross_language_schema(path: &RepoRelPath) -> bool {
     let ext = path.extension().unwrap_or("");
     let name = path.file_name().unwrap_or("");
-    matches!(ext, "proto" | "graphql" | "gql" | "fbs" | "thrift")
-        || name.contains("openapi") && matches!(ext, "json" | "yaml" | "yml")
+    if matches!(ext, "proto" | "graphql" | "gql" | "fbs" | "thrift") {
+        return true;
+    }
+    // Documentation-only rendered OpenAPI specs (e.g. `docs/redoc/.../openapi.json`) are not
+    // cross-language codegen inputs, whereas root/spec OpenAPI schemas remain fail-closed.
+    let in_docs_dir = path.as_str().starts_with("docs/") || path.as_str().contains("/docs/");
+    !in_docs_dir && name.contains("openapi") && matches!(ext, "json" | "yaml" | "yml")
 }

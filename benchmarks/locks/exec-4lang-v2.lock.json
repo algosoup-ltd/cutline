@@ -1,0 +1,117 @@
+{
+  "schema_version": 2,
+  "suite_name": "exec-4lang-v2",
+  "config_path": "benchmarks/configs/exec-4lang.toml",
+  "config_hash": "1262b73d5e176c9576ca1a7f074ab81bccdc5252bfe040b6e24dd435baaab93c",
+  "locked_at_utc": "2026-12-22T20:42:00Z",
+  "repos": {
+    "fastapi": [
+      {
+        "base": "be154114d8e42cb8700f6da5e674581ee45acca0",
+        "head": "df5e25c2d07a7f3fcee385a4c3f005a380451647",
+        "label": "\ud83d\udd28 Get rid of `pull_request_target` trigger in GH workflows (#16895)"
+      },
+      {
+        "base": "df5e25c2d07a7f3fcee385a4c3f005a380451647",
+        "head": "48f3584d8bf2326e26b5ccd4fc26156a49e6937b",
+        "label": "\ud83d\udcdd Update release notes"
+      },
+      {
+        "base": "48f3584d8bf2326e26b5ccd4fc26156a49e6937b",
+        "head": "1ad816ff2ba92eab7861b91b94520511920f2c22",
+        "label": "\u2705 Fix telemetry tests with OpenTelemetry 1.46 (#16991)"
+      },
+      {
+        "base": "1ad816ff2ba92eab7861b91b94520511920f2c22",
+        "head": "a54b1613cc42a79de761d436d9e38e3c9dbed811",
+        "label": "\ud83d\udcdd Update release notes"
+      },
+      {
+        "base": "a54b1613cc42a79de761d436d9e38e3c9dbed811",
+        "head": "869621f136fe4d8d9b7690a7e57c8683351f98bf",
+        "label": "\ud83d\udc1b Exclude route caches from `repr()` and equality for included routers (#16990)"
+      }
+    ],
+    "hono": [
+      {
+        "base": "aeb5e626edf458862f2eb9f18d6154406e5c5ca6",
+        "head": "4da11eedbeb36d1609a72edbf7067c761da660e1",
+        "label": "Merge commit from fork"
+      },
+      {
+        "base": "4da11eedbeb36d1609a72edbf7067c761da660e1",
+        "head": "6a158d4844f42e14c3fce2e6aff4ea10f0de4cf7",
+        "label": "Merge commit from fork"
+      },
+      {
+        "base": "6a158d4844f42e14c3fce2e6aff4ea10f0de4cf7",
+        "head": "48d6c2e76fcd9e7905d146f5bb798790b8520391",
+        "label": "Merge commit from fork"
+      },
+      {
+        "base": "48d6c2e76fcd9e7905d146f5bb798790b8520391",
+        "head": "10314ab3bf8d90105a520dda1090aebeafc322e8",
+        "label": "5.0.5"
+      },
+      {
+        "base": "10314ab3bf8d90105a520dda1090aebeafc322e8",
+        "head": "ce17fdf39c58f23e6279a718c5b53a2ce6795ffc",
+        "label": "Merge commit from fork"
+      }
+    ],
+    "ripgrep": [
+      {
+        "base": "0856f3971e9f0bd987282dfec64494e9e03e860d",
+        "head": "b674410666d5aa3fd66c9d4683791ae811fe4fae",
+        "label": "feat: support RIPGREP_THREADS environment variable (#3317)"
+      },
+      {
+        "base": "b674410666d5aa3fd66c9d4683791ae811fe4fae",
+        "head": "c4fc789beded6b4ad1232e5b0a66c99ee06dd282",
+        "label": "chore: update dependencies"
+      },
+      {
+        "base": "c4fc789beded6b4ad1232e5b0a66c99ee06dd282",
+        "head": "669cb4c755db20b26c3af3d923c042ae224c7496",
+        "label": "chore(release): 16.0.0"
+      },
+      {
+        "base": "669cb4c755db20b26c3af3d923c042ae224c7496",
+        "head": "4a51093f78bfbef86d89275f4916fd6b6039fe9e",
+        "label": "chore: update homebrew tap"
+      },
+      {
+        "base": "4a51093f78bfbef86d89275f4916fd6b6039fe9e",
+        "head": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+        "label": "fix: clear trailing backgrounds after colored matches (#3630)"
+      }
+    ],
+    "gin": [
+      {
+        "base": "3d62405c354ab410a595ee0b5baa2c01d9a9b3bf",
+        "head": "ef44f50a32ee2c0a13d71281657147c0ae3bb4dd",
+        "label": "build(deps): upgrade golang.org/x/net to v0.62.0 (#4972)"
+      },
+      {
+        "base": "ef44f50a32ee2c0a13d71281657147c0ae3bb4dd",
+        "head": "be25bc22a6b1ac7a4567a049627923f00004909d",
+        "label": "perf(logger): use io.WriteString for log output (#4652)"
+      },
+      {
+        "base": "be25bc22a6b1ac7a4567a049627923f00004909d",
+        "head": "06a734e495c4cae00424e1b5efad77a63eadc598",
+        "label": "docs: remove Go Report Card badge from README (#4976)"
+      },
+      {
+        "base": "06a734e495c4cae00424e1b5efad77a63eadc598",
+        "head": "c46982bef4e631cd6e8af239a581325625c73dcc",
+        "label": "docs: fix article in Error type godoc (#4938)"
+      },
+      {
+        "base": "c46982bef4e631cd6e8af239a581325625c73dcc",
+        "head": "fb80bbdcf8d22f4e2fdc49adaae49ea2b58509f7",
+        "label": "build(deps): upgrade golang.org/x/net to v0.64.0 (#4980)"
+      }
+    ]
+  }
+}

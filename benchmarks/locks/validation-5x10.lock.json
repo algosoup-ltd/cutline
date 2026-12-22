@@ -1,0 +1,286 @@
+{
+  "schema_version": 2,
+  "suite_name": "validation-5x10",
+  "config_path": "benchmarks/configs/validation-5x10.toml",
+  "config_hash": "626a2da2bdc125a2aeccaee6ef97b2cee3c44a1b4fdcf51328f1205dd2f7171d",
+  "locked_at_utc": "2026-12-22T18:55:00Z",
+  "repos": {
+    "uv": [
+      {
+        "base": "d488b49dd042f61cd35784c4e5af7f8db453a545",
+        "head": "29f488acb96a1792af46620e79b1605e88a24157",
+        "label": "Update Rust crate ctrlc to v3.5.3 (#24143)"
+      },
+      {
+        "base": "29f488acb96a1792af46620e79b1605e88a24157",
+        "head": "71894d0a64bb62f72545de3cb5b34bd1a1f825a5",
+        "label": "Update Rust crate criterion to v6.1.0 (#24156)"
+      },
+      {
+        "base": "71894d0a64bb62f72545de3cb5b34bd1a1f825a5",
+        "head": "cb518b1de7ff9d0a4d2d86d9109f39968dbe9860",
+        "label": "Restore the authorized Cargo Vet and security review workflow pins (#24168)"
+      },
+      {
+        "base": "cb518b1de7ff9d0a4d2d86d9109f39968dbe9860",
+        "head": "64a02c3f4eca5d6f2deb1a173bf0286e40e3db28",
+        "label": "Reuse upload-time cutoff checks from resolver range widening (#24166)"
+      },
+      {
+        "base": "64a02c3f4eca5d6f2deb1a173bf0286e40e3db28",
+        "head": "75fc4cd2c832ce395c72e606490fc9bd7401188b",
+        "label": "Update acj/freebsd-firecracker-action action to v0.13.1 (#23763)"
+      },
+      {
+        "base": "75fc4cd2c832ce395c72e606490fc9bd7401188b",
+        "head": "a70406241d221042b4f84ef646a2614639cf9aef",
+        "label": "Upgrade to Jiff 1 (#24169)"
+      },
+      {
+        "base": "a70406241d221042b4f84ef646a2614639cf9aef",
+        "head": "19d931078e898c527750fa165afbf1de7b9fb0f2",
+        "label": "Use `DistInfoName` for the wheel\u2019s metadata directory (#24111)"
+      },
+      {
+        "base": "19d931078e898c527750fa165afbf1de7b9fb0f2",
+        "head": "ef7d244e31672d6c6702188d596ad83d2050448e",
+        "label": "Fall back when a later hardlink or reflink crosses filesystems (#24172)"
+      },
+      {
+        "base": "ef7d244e31672d6c6702188d596ad83d2050448e",
+        "head": "d1771dd96d23f3d98f589ee2812ee4398ea2601c",
+        "label": "Pilot code quality reviews as PR artifacts for woodruffw (#24174)"
+      },
+      {
+        "base": "d1771dd96d23f3d98f589ee2812ee4398ea2601c",
+        "head": "cf84444f465fa1ecef4506859e348a96eb4df7f7",
+        "label": "Reuse dependency lists across resolver forks (#24184)"
+      }
+    ],
+    "ripgrep": [
+      {
+        "base": "6664fc5ac4b604b34b2617e82184e4a9a1cf0267",
+        "head": "d095d52d8850cf0ee2afd5ad8fcf23c0e139518c",
+        "label": "chore: remove `push.tags` trigger for crate publishing"
+      },
+      {
+        "base": "d095d52d8850cf0ee2afd5ad8fcf23c0e139518c",
+        "head": "8493ee39ef5de51e8ecaddd1c1f26532b25111c4",
+        "label": "chore: make it possible to run the release workflow manually"
+      },
+      {
+        "base": "8493ee39ef5de51e8ecaddd1c1f26532b25111c4",
+        "head": "574b20493bcf6f20c1aea43d4b3b9952fc3ee17f",
+        "label": "chore: fix release (#3625)"
+      },
+      {
+        "base": "574b20493bcf6f20c1aea43d4b3b9952fc3ee17f",
+        "head": "9c49a258944543082630246983b373525bb9f851",
+        "label": "fix: fall back past MAX_LOOK_AHEAD in multi-line match discovery (#3503)"
+      },
+      {
+        "base": "9c49a258944543082630246983b373525bb9f851",
+        "head": "0856f3971e9f0bd987282dfec64494e9e03e860d",
+        "label": "chore: pin `cargo-deb` installation"
+      },
+      {
+        "base": "0856f3971e9f0bd987282dfec64494e9e03e860d",
+        "head": "b674410666d5aa3fd66c9d4683791ae811fe4fae",
+        "label": "feat: support RIPGREP_THREADS environment variable (#3317)"
+      },
+      {
+        "base": "b674410666d5aa3fd66c9d4683791ae811fe4fae",
+        "head": "c4fc789beded6b4ad1232e5b0a66c99ee06dd282",
+        "label": "chore: update dependencies"
+      },
+      {
+        "base": "c4fc789beded6b4ad1232e5b0a66c99ee06dd282",
+        "head": "669cb4c755db20b26c3af3d923c042ae224c7496",
+        "label": "chore(release): 16.0.0"
+      },
+      {
+        "base": "669cb4c755db20b26c3af3d923c042ae224c7496",
+        "head": "4a51093f78bfbef86d89275f4916fd6b6039fe9e",
+        "label": "chore: update homebrew tap"
+      },
+      {
+        "base": "4a51093f78bfbef86d89275f4916fd6b6039fe9e",
+        "head": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+        "label": "fix: clear trailing backgrounds after colored matches (#3630)"
+      }
+    ],
+    "vite": [
+      {
+        "base": "362608769eb5e89c004b333cdbabcd31b1d4a32f",
+        "head": "e89f649086e1fe3b5a8fa73185bffafdae01ed41",
+        "label": "test: pass timeout as number to `vi.waitFor` (#24502)"
+      },
+      {
+        "base": "6b1b9770f7c99de3742e80e382eae2f5958a376a",
+        "head": "66c1aca590933a536bd82a7970364f331bf39590",
+        "label": "chore(deps): update typescript to 7.1.2 (#24541)"
+      },
+      {
+        "base": "66c1aca590933a536bd82a7970364f331bf39590",
+        "head": "3c8690f784171d4627e567d5f4718788c54389f5",
+        "label": "feat(create-vite): update to TypeScript 7.1 (#24542)"
+      },
+      {
+        "base": "3c8690f784171d4627e567d5f4718788c54389f5",
+        "head": "1fe551f1c791a0495f9a32ad041f88d9a4680203",
+        "label": "release: v8.4.5 (#24543)"
+      },
+      {
+        "base": "1fe551f1c791a0495f9a32ad041f88d9a4680203",
+        "head": "96420fef00e2cd86f0bf9a0baacfd01132638eb5",
+        "label": "release: plugin-legacy@8.2.6 (#24544)"
+      },
+      {
+        "base": "96420fef00e2cd86f0bf9a0baacfd01132638eb5",
+        "head": "636f40a6fdcd40157905e62057a62ba42c733976",
+        "label": "release: create-vite@9.4.2 (#24545)"
+      },
+      {
+        "base": "636f40a6fdcd40157905e62057a62ba42c733976",
+        "head": "3a69deb7a5901cf89840f162af8829bdc556e839",
+        "label": "fix(css): hit the same-dir fast path in rebaseUrls on Windows (#24510)"
+      },
+      {
+        "base": "3a69deb7a5901cf89840f162af8829bdc556e839",
+        "head": "52ae00d49dfed4435783c44792503f85e5b84f6a",
+        "label": "fix(wasm): handle reserved export names (#24549)"
+      },
+      {
+        "base": "52ae00d49dfed4435783c44792503f85e5b84f6a",
+        "head": "e911e790d353f6849e5861cdea657f1ced694362",
+        "label": "fix(dev): don't inject `require()` into files without import or export (#24555)"
+      },
+      {
+        "base": "e911e790d353f6849e5861cdea657f1ced694362",
+        "head": "061db53fb84fc41c89e07aa4d1b598ca78c22cee",
+        "label": "fix(legacy): avoid DOM clobbering (#24561)"
+      }
+    ],
+    "argo-cd": [
+      {
+        "base": "f8d1fd74eea9671ba496a5e787a984ffbc29495e",
+        "head": "3c58f7b91223b06262eff49ef1147336b03b4d67",
+        "label": "fix(cli): request only printed fields in app list (#31829) (#31831)"
+      },
+      {
+        "base": "3c58f7b91223b06262eff49ef1147336b03b4d67",
+        "head": "dddb05589826a187d2469aefe23a3c611f7512de",
+        "label": "fix(health): avoid nil status dereference in HumioCluster health check (#31855)"
+      },
+      {
+        "base": "dddb05589826a187d2469aefe23a3c611f7512de",
+        "head": "fe0ddffc0c2a5ec453137f69c8cbdd09caa96d2c",
+        "label": "fix(cli): do not require a kubeconfig for rbac can/validate with --policy-file (#17334) (#31780)"
+      },
+      {
+        "base": "fe0ddffc0c2a5ec453137f69c8cbdd09caa96d2c",
+        "head": "71418b34b7d8abc3eb12351e1f701bd91ed8b8b1",
+        "label": "docs: clarify Helm options for config management plugins (#13413) (#31857)"
+      },
+      {
+        "base": "71418b34b7d8abc3eb12351e1f701bd91ed8b8b1",
+        "head": "8fa7607600046726846e867b71dd799c10cb1177",
+        "label": "fix(health): handle Kruise AdvancedCronJob without a status (#31850) (#31874)"
+      },
+      {
+        "base": "8fa7607600046726846e867b71dd799c10cb1177",
+        "head": "2dafec84b0adab933620bacd7fcdf54946786407",
+        "label": "fix(applicationset): verify ambiguous GitLab SCM 404s (#31101) (#31392)"
+      },
+      {
+        "base": "2dafec84b0adab933620bacd7fcdf54946786407",
+        "head": "2ddd68c9065d16cebb4ba58fe93c123c283d75eb",
+        "label": "chore(renovate): exclude pnpm.lock and other lock files (#31864)"
+      },
+      {
+        "base": "2ddd68c9065d16cebb4ba58fe93c123c283d75eb",
+        "head": "56a935d0414bc3b82a4161b8b88d889a1b468a51",
+        "label": "chore(deps): bump github.com/go-openapi/loads from 0.26.1 to 0.27.0 (#31906)"
+      },
+      {
+        "base": "56a935d0414bc3b82a4161b8b88d889a1b468a51",
+        "head": "7050da266b4b4447750c90623a8608d8b6d00993",
+        "label": "chore(deps): bump github.com/Azure/kubelogin from 0.2.22 to 0.2.23 (#31905)"
+      },
+      {
+        "base": "7050da266b4b4447750c90623a8608d8b6d00993",
+        "head": "f1e80edb557cf3012cfb9c2e31cb13132b7bb8df",
+        "label": "chore(deps-dev): bump eslint-config-prettier from 10.1.8 to 10.2.0 in /ui (#31904)"
+      }
+    ],
+    "pydantic": [
+      {
+        "base": "42b926def1c5980216035d0144c5f365fbd8791b",
+        "head": "e095917019c8390caf4fc96fa0b8c1cdfbbd9007",
+        "label": "Drop the settings-sources fragment that does not exist in migration guide (#14562)"
+      },
+      {
+        "base": "e095917019c8390caf4fc96fa0b8c1cdfbbd9007",
+        "head": "7ca24548dc4edc11b5162bd68c8cdac95261b095",
+        "label": "Mark the discriminator as `required` in the JSON Schema of discriminated unions (#14576)"
+      },
+      {
+        "base": "7ca24548dc4edc11b5162bd68c8cdac95261b095",
+        "head": "5e89bf633c9cf7f140ff60ba1a9a7d5d33f75dd1",
+        "label": "Reject paths whose parent is not a directory in `NewPath` (#14578)"
+      },
+      {
+        "base": "5e89bf633c9cf7f140ff60ba1a9a7d5d33f75dd1",
+        "head": "11502588f3bc050cb63bc9d32f64be796b151886",
+        "label": "Fix missing `preserve_empty_path` argument in `Url` and `MultiHostUrl` type definitions (#14579)"
+      },
+      {
+        "base": "11502588f3bc050cb63bc9d32f64be796b151886",
+        "head": "fa4a8139578e24376d74aa6aefad02feff14c8e2",
+        "label": "Handle `OnErrorOmit` on extra values (#14582)"
+      },
+      {
+        "base": "fa4a8139578e24376d74aa6aefad02feff14c8e2",
+        "head": "4cf5bb6cd8a423b4a63a8463e231a03a67e47e13",
+        "label": "Use `val_json_bytes` for the format of `bytes` in validation JSON schemas (#14005)"
+      },
+      {
+        "base": "4cf5bb6cd8a423b4a63a8463e231a03a67e47e13",
+        "head": "a723ef5691c481d83d4c964193a26699f51e399f",
+        "label": "Fix `model_construct()` return type and instance calls with the mypy plugin (#14584)"
+      },
+      {
+        "base": "a723ef5691c481d83d4c964193a26699f51e399f",
+        "head": "f6c9c752e228a46675882139efc57ccfa3583c62",
+        "label": "List the dependencies for the queue documentation examples (#14589)"
+      },
+      {
+        "base": "f6c9c752e228a46675882139efc57ccfa3583c62",
+        "head": "9fe63088128f3d75313d530a25f2755a6591e79f",
+        "label": "Fix order of inherited fields depending on the mypy cache in the mypy plugin (#14594)"
+      },
+      {
+        "base": "9fe63088128f3d75313d530a25f2755a6591e79f",
+        "head": "779f9c03144d2732b0d7ec792b6a6507525ae098",
+        "label": "Fix inherited frozen fields not being read-only in the mypy plugin (#14595)"
+      }
+    ],
+    "cutline-self": [
+      {
+        "base": "72fda7d7c3ac519449a00e8bf16d0a3bc690a86c",
+        "head": "cd1465fa1030e673004070798146fb2a484a9f86",
+        "label": "feat(tia,shard): upgrade TIA Gen 1.5/2 coverage and Shard Level 2 boulder splitting"
+      },
+      {
+        "base": "cd1465fa1030e673004070798146fb2a484a9f86",
+        "head": "90ac218a4477e099d9dc9610ce11c5bb1a629ab7",
+        "label": "feat(matrix): add standalone cutline matrix 2^k empirical ablation engine"
+      },
+      {
+        "base": "7b976c691833ad1260b746ac1b6ed68dbc849772",
+        "head": "80c6763aca246b098c7f53e28f5d340964c881a6",
+        "label": "fix(tia,shard,matrix,benchmark): harden safety invariants from blind review"
+      }
+    ]
+  }
+}

@@ -6,10 +6,18 @@ branding:
   color: "gray-dark"
 
 inputs:
+  goal:
+    description: "Optional goal-driven per-PR optimiser ('time', 'compute', or 'safe'). When set, Cutline dynamically activates scope/tia/shard per PR in <1ms instead of manual mode wiring."
+    required: false
+    default: ""
   mode:
-    description: "Acceleration mode: 'tia', 'shard', or 'tia+shard'."
+    description: "Acceleration mode: any '+' combination of 'scope', 'tia', and 'shard' (e.g. 'scope', 'tia', 'shard', 'scope+tia', 'scope+shard', 'tia+shard', 'scope+tia+shard')."
     required: false
     default: "tia"
+  scope_target:
+    description: "Scope check target when 'scope' is enabled: 'all', 'build', 'lint', or 'typecheck'."
+    required: false
+    default: "all"
   base:
     description: "Base git revision for TIA diff (defaults to PR base SHA or HEAD~1)."
     required: false
@@ -78,6 +86,30 @@ outputs:
   plan_path:
     description: "Path to saved SelectionPlan JSON file (.cutline/selection-plan.json)."
     value: ${{ steps.run_cutline.outputs.plan_path }}
+  should_run:
+    description: "Boolean string ('true'/'false') emitted by cutline scope for CI job gating."
+    value: ${{ steps.run_cutline.outputs.should_run }}
+  affected_packages:
+    description: "JSON array of transitively affected workspace packages emitted by cutline scope."
+    value: ${{ steps.run_cutline.outputs.affected_packages }}
+  affected_files:
+    description: "JSON array of transitively affected files emitted by cutline scope."
+    value: ${{ steps.run_cutline.outputs.affected_files }}
+  package_reduction_pct:
+    description: "Percentage of workspace packages skipped by cutline scope."
+    value: ${{ steps.run_cutline.outputs.package_reduction_pct }}
+  scope_plan_path:
+    description: "Path to saved ScopePlan JSON file (.cutline/scope-plan.json)."
+    value: ${{ steps.run_cutline.outputs.scope_plan_path }}
+  active_modules:
+    description: "JSON array of modules dynamically activated for this PR when `goal` is set."
+    value: ${{ steps.run_cutline.outputs.active_modules }}
+  decision_summary:
+    description: "Plain-English summary of why Cutline chose those modules on this PR."
+    value: ${{ steps.run_cutline.outputs.decision_summary }}
+  optimise_plan_path:
+    description: "Path to saved PrOptimisePlan JSON file (.cutline/optimise-plan.json)."
+    value: ${{ steps.run_cutline.outputs.optimise_plan_path }}
 
 runs:
   using: "composite"
@@ -124,43 +156,162 @@ runs:
     - name: Run Cutline
       id: run_cutline
       shell: bash
+      env:
+        CUTLINE_BIN: ${{ steps.resolve_bin.outputs.bin }}
+        CUTLINE_GOAL: ${{ inputs.goal }}
+        CUTLINE_MODE: ${{ inputs.mode }}
+        CUTLINE_BASE: ${{ inputs.base }}
+        CUTLINE_HEAD: ${{ inputs.head }}
+        CUTLINE_PR_BASE: ${{ github.event.pull_request.base.sha }}
+        CUTLINE_SCOPE_TARGET: ${{ inputs.scope_target }}
+        CUTLINE_PACKAGE: ${{ inputs.package }}
+        CUTLINE_SHARDS: ${{ inputs.shards }}
+        CUTLINE_TARGET_SECONDS: ${{ inputs.target_seconds }}
+        CUTLINE_MAX_SHARDS: ${{ inputs.max_shards }}
+        CUTLINE_SHARD_INDEX: ${{ inputs.shard_index }}
+        CUTLINE_EXEC: ${{ inputs.exec }}
+        CUTLINE_SHADOW: ${{ inputs.shadow }}
+        CUTLINE_SUMMARY: ${{ inputs.summary }}
+        CUTLINE_WORKFLOW_REF: ${{ github.workflow_ref }}
       run: |
         set -euo pipefail
-        BIN="${{ steps.resolve_bin.outputs.bin }}"
+        BIN="${CUTLINE_BIN}"
         mkdir -p .cutline
 
         if [[ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" == "true" ]]; then
           echo "::warning::Shallow git clone detected. Set actions/checkout fetch-depth: 0 for accurate TIA; Cutline will fail closed if merge-base is unreachable."
         fi
 
-        BASE="${{ inputs.base }}"
+        BASE="${CUTLINE_BASE}"
         if [[ -z "${BASE}" ]]; then
-          if [[ -n "${{ github.event.pull_request.base.sha }}" ]]; then
-            BASE="${{ github.event.pull_request.base.sha }}"
+          if [[ -n "${CUTLINE_PR_BASE}" ]]; then
+            BASE="${CUTLINE_PR_BASE}"
           else
             BASE="HEAD~1"
           fi
         fi
 
         PKG_ARGS=()
-        if [[ -n "${{ inputs.package }}" ]]; then
-          PKG_ARGS=(--package "${{ inputs.package }}")
+        if [[ -n "${CUTLINE_PACKAGE}" ]]; then
+          PKG_ARGS=(--package "${CUTLINE_PACKAGE}")
         fi
 
         SUMMARY_ARGS=()
-        if [[ "${{ inputs.summary }}" == "true" ]]; then
+        if [[ "${CUTLINE_SUMMARY}" == "true" ]]; then
           SUMMARY_ARGS=(--summary)
         fi
 
         PLAN_PATH=".cutline/selection-plan.json"
-        MODE="${{ inputs.mode }}"
+        SCOPE_PLAN_PATH=".cutline/scope-plan.json"
+        OPTIMISE_PLAN_PATH=".cutline/optimise-plan.json"
+        GOAL="${CUTLINE_GOAL}"
+        MODE="${CUTLINE_MODE}"
 
-        if [[ "${MODE}" == "tia" || "${MODE}" == "tia+shard" ]]; then
-          TIA_CMD=("${BIN}" tia --base "${BASE}" --head "${{ inputs.head }}" --json "${PKG_ARGS[@]}" "${SUMMARY_ARGS[@]}")
-          if [[ "${MODE}" == "tia" && "${{ inputs.exec }}" == "true" ]]; then
+        WF_ARGS=()
+        if [[ -n "${CUTLINE_WORKFLOW_REF}" ]]; then
+          WF_ARGS=(--workflow-file "${CUTLINE_WORKFLOW_REF}")
+        fi
+
+        if [[ -n "${GOAL}" ]]; then
+          case "${GOAL}" in
+            time|compute|safe) ;;
+            *) echo "error: invalid goal '${GOAL}' (expected 'time', 'compute', or 'safe')" >&2; exit 64 ;;
+          esac
+          if [[ "${CUTLINE_SHADOW}" == "true" ]]; then
+            echo "error: shadow='true' is not supported with goal='${GOAL}'; use mode='tia' with shadow='true' for audit runs" >&2
+            exit 64
+          fi
+
+          OPT_CMD=(
+            "${BIN}" optimise
+            --goal "${GOAL}"
+            --base "${BASE}"
+            --head "${CUTLINE_HEAD}"
+            --scope-target "${CUTLINE_SCOPE_TARGET}"
+            --target-seconds "${CUTLINE_TARGET_SECONDS}"
+            --max-shards "${CUTLINE_MAX_SHARDS}"
+            --plan-out "${OPTIMISE_PLAN_PATH}"
+            "${PKG_ARGS[@]}"
+            "${WF_ARGS[@]}"
+            "${SUMMARY_ARGS[@]}"
+          )
+          if [[ -n "${CUTLINE_SHARD_INDEX}" ]]; then
+            OPT_CMD+=(--shard-index "${CUTLINE_SHARD_INDEX}")
+          fi
+          if [[ "${CUTLINE_EXEC}" == "true" ]]; then
+            OPT_CMD+=(--exec)
+          fi
+          "${OPT_CMD[@]}"
+
+          python3 - "${OPTIMISE_PLAN_PATH}" "${SCOPE_PLAN_PATH}" "${PLAN_PATH}" >> "$GITHUB_OUTPUT" <<'PY'
+        import json, sys
+        plan = json.load(open(sys.argv[1]))
+        print(f"should_run={'true' if plan['should_run_ci'] else 'false'}")
+        print(f"active_modules={json.dumps(plan['active_modules'])}")
+        print(f"decision_summary={plan['decision_summary']}")
+        print(f"optimise_plan_path={sys.argv[1]}")
+        sp = plan.get("scope_plan")
+        if sp:
+            open(sys.argv[2], "w").write(json.dumps(sp, indent=2) + "\n")
+            print(f"affected_packages={json.dumps(sp['affected_packages'])}")
+            print(f"affected_files={json.dumps(sp['affected_files'])}")
+            print(f"package_reduction_pct={sp['package_reduction_pct']}")
+            print(f"scope_plan_path={sys.argv[2]}")
+        tp = plan.get("selection_plan")
+        if tp:
+            open(sys.argv[3], "w").write(json.dumps(tp, indent=2) + "\n")
+            print(f"mode={tp['mode']}")
+            print(f"selected_tests={len(tp['selected_tests'])}")
+            print(f"total_tests={tp['total_discovered_tests']}")
+            print(f"reduction_pct={tp['reduction_pct']}")
+            print(f"plan_path={sys.argv[3]}")
+        shp = plan.get("shard_plan")
+        if shp:
+            inc = [{"shard": s["index"], "total": shp["chosen_shards"]} for s in shp["shards"]]
+            print(f"matrix={json.dumps({'include': inc})}")
+        else:
+            print('matrix={"include":[{"shard":1,"total":1}]}')
+        PY
+          exit 0
+        fi
+
+        HAS_SCOPE=false
+        HAS_TIA=false
+        HAS_SHARD=false
+        IFS='+' read -ra MODE_PARTS <<< "${MODE}"
+        for part in "${MODE_PARTS[@]}"; do
+          case "${part}" in
+            scope) HAS_SCOPE=true ;;
+            tia)   HAS_TIA=true ;;
+            shard) HAS_SHARD=true ;;
+            *) echo "error: unsupported mode component '${part}' in mode '${MODE}'" >&2; exit 64 ;;
+          esac
+        done
+
+        if [[ "${HAS_SCOPE}" == "true" ]]; then
+          SCOPE_CMD=("${BIN}" scope --base "${BASE}" --head "${CUTLINE_HEAD}" --target "${CUTLINE_SCOPE_TARGET}" --json "${PKG_ARGS[@]}" "${WF_ARGS[@]}" "${SUMMARY_ARGS[@]}")
+          if [[ "${CUTLINE_EXEC}" == "true" ]]; then
+            SCOPE_CMD+=(--exec)
+          fi
+          "${SCOPE_CMD[@]}" > "${SCOPE_PLAN_PATH}"
+
+          python3 - "${SCOPE_PLAN_PATH}" >> "$GITHUB_OUTPUT" <<'PY'
+        import json, sys
+        plan = json.load(open(sys.argv[1]))
+        print(f"should_run={'true' if plan['should_run_ci'] else 'false'}")
+        print(f"affected_packages={json.dumps(plan['affected_packages'])}")
+        print(f"affected_files={json.dumps(plan['affected_files'])}")
+        print(f"package_reduction_pct={plan['package_reduction_pct']}")
+        print(f"scope_plan_path={sys.argv[1]}")
+        PY
+        fi
+
+        if [[ "${HAS_TIA}" == "true" ]]; then
+          TIA_CMD=("${BIN}" tia --base "${BASE}" --head "${CUTLINE_HEAD}" --json "${PKG_ARGS[@]}" "${WF_ARGS[@]}" "${SUMMARY_ARGS[@]}")
+          if [[ "${HAS_SHARD}" == "false" && "${CUTLINE_EXEC}" == "true" ]]; then
             TIA_CMD+=(--exec)
           fi
-          if [[ "${{ inputs.shadow }}" == "true" ]]; then
+          if [[ "${CUTLINE_SHADOW}" == "true" ]]; then
             TIA_CMD+=(--shadow)
           fi
           "${TIA_CMD[@]}" > "${PLAN_PATH}"
@@ -176,22 +327,22 @@ runs:
         PY
         fi
 
-        if [[ "${MODE}" == "shard" || "${MODE}" == "tia+shard" ]]; then
+        if [[ "${HAS_SHARD}" == "true" ]]; then
           SHARD_CMD=(
             "${BIN}" shard
-            --shards "${{ inputs.shards }}"
-            --target-seconds "${{ inputs.target_seconds }}"
-            --max-shards "${{ inputs.max_shards }}"
+            --shards "${CUTLINE_SHARDS}"
+            --target-seconds "${CUTLINE_TARGET_SECONDS}"
+            --max-shards "${CUTLINE_MAX_SHARDS}"
             "${PKG_ARGS[@]}"
             "${SUMMARY_ARGS[@]}"
           )
-          if [[ "${MODE}" == "tia+shard" ]]; then
+          if [[ "${HAS_TIA}" == "true" ]]; then
             SHARD_CMD+=(--from-plan "${PLAN_PATH}")
           fi
-          if [[ -n "${{ inputs.shard_index }}" ]]; then
-            SHARD_CMD+=(--index "${{ inputs.shard_index }}")
+          if [[ -n "${CUTLINE_SHARD_INDEX}" ]]; then
+            SHARD_CMD+=(--index "${CUTLINE_SHARD_INDEX}")
           fi
-          if [[ "${{ inputs.exec }}" == "true" ]]; then
+          if [[ "${CUTLINE_EXEC}" == "true" ]]; then
             SHARD_CMD+=(--exec)
             "${SHARD_CMD[@]}"
           else

@@ -2,8 +2,11 @@
 resolver = "2"
 members = [
   "crates/cutline-core",
+  "crates/cutline-graph",
   "crates/cutline-tia",
+  "crates/cutline-scope",
   "crates/cutline-shard",
+  "crates/cutline-optimise",
   "crates/cutline-matrix",
   "crates/adapters/cutline-adapter-generic",
   "crates/adapters/cutline-adapter-rust",
@@ -12,7 +15,7 @@ members = [
   "crates/adapters/cutline-adapter-go",
   "crates/cutline-cli",
 ]
-exclude = ["benchmarks/worktrees"]
+exclude = ["benchmarks/worktrees", ".cutline-bench-cache"]
 
 [workspace.package]
 version = "0.1.0"

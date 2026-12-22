@@ -6,9 +6,7 @@ license.workspace = true
 
 [dependencies]
 cutline-core = { path = "../cutline-core" }
-globset.workspace = true
-ignore.workspace = true
-rayon.workspace = true
+cutline-graph = { path = "../cutline-graph" }
 thiserror.workspace = true
 
 [dev-dependencies]

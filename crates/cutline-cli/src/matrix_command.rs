@@ -3,12 +3,17 @@ use crate::cli_router::MatrixArgs;
 use cutline_core::cutline_config::CutlineConfig;
 use cutline_core::exit_codes::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE};
 use cutline_core::matrix_report::{MatrixMode, render_matrix_markdown};
-use cutline_matrix::{MatrixModule, MatrixRequest, PrSpec, run_matrix};
+use cutline_core::optimise_plan::OptimiseGoal;
+use cutline_matrix::{
+    MatrixModule, MatrixRequest, MatrixTarget, MatrixTargetSpec, ModuleCombo, PrSpec, run_matrix,
+};
 use cutline_shard::{ShardPackOptions, ShardSizing};
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::str::FromStr;
 
 #[derive(Debug, Deserialize)]
 struct CommitEntryJson {
@@ -123,18 +128,28 @@ pub fn run_matrix_command(args: &MatrixArgs) -> i32 {
     let registry = AdapterRegistry::default_builtin();
     let adapters = registry.as_slice();
 
+    let target_spec = match resolve_target_spec(args, mode) {
+        Ok(spec) => spec,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return EXIT_USAGE;
+        }
+    };
+
     let report = match run_matrix(&MatrixRequest {
         repo_root: &repo_root,
         repo_id,
         prs,
         modules,
+        target_spec,
         mode,
         package_filter: args.package.as_deref(),
         cache_path,
         timings_path: args.timings.clone(),
+        checkpoint_path: args.checkpoint_file.clone(),
+        stream_events: args.stream_events,
         shard_sizing,
         shard_options,
-        baseline_wall_seconds: args.baseline_wall_seconds,
         max_runs: args.max_runs,
         config: &config,
         adapters: &adapters,
@@ -284,4 +299,89 @@ fn resolve_pr_specs(repo_root: &Path, args: &MatrixArgs) -> Result<Vec<PrSpec>, 
     }
 
     Ok(specs)
+}
+
+fn resolve_target_spec(args: &MatrixArgs, mode: MatrixMode) -> Result<MatrixTargetSpec, String> {
+    let chosen_modes = usize::from(args.goals.is_some())
+        + usize::from(args.combos.is_some())
+        + usize::from(args.all_combos);
+    if chosen_modes > 1 {
+        return Err(
+            "cannot combine --goals, --combos, and --all-combos; pick at most one target selector"
+                .to_owned(),
+        );
+    }
+
+    if let Some(ref raw_goals) = args.goals {
+        let mut targets = Vec::new();
+        for tok in raw_goals.split(',') {
+            let trimmed = tok.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.eq_ignore_ascii_case("baseline") {
+                if !targets.contains(&MatrixTarget::Baseline) {
+                    targets.push(MatrixTarget::Baseline);
+                }
+            } else {
+                let goal = OptimiseGoal::from_str(trimmed)?;
+                let t = MatrixTarget::Goal(goal);
+                if !targets.contains(&t) {
+                    targets.push(t);
+                }
+            }
+        }
+        if targets.is_empty() {
+            return Err("--goals must specify at least one target (e.g. baseline,time)".to_owned());
+        }
+        return Ok(MatrixTargetSpec::Goals(targets));
+    }
+
+    if let Some(ref raw_combos) = args.combos {
+        let mut combos = Vec::new();
+        for tok in raw_combos.split(',') {
+            let trimmed = tok.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.eq_ignore_ascii_case("baseline") {
+                combos.push(ModuleCombo {
+                    name: "baseline".to_owned(),
+                    modules: BTreeSet::new(),
+                });
+                continue;
+            }
+            let mut mods = BTreeSet::new();
+            for part in trimmed.split('+') {
+                let m = MatrixModule::parse(part).map_err(|e| e.to_string())?;
+                mods.insert(m);
+            }
+            let name = mods
+                .iter()
+                .map(|m| m.as_str())
+                .collect::<Vec<_>>()
+                .join("+");
+            combos.push(ModuleCombo {
+                name,
+                modules: mods,
+            });
+        }
+        if combos.is_empty() {
+            return Err(
+                "--combos must specify at least one combination (e.g. baseline,scope+tia)"
+                    .to_owned(),
+            );
+        }
+        return Ok(MatrixTargetSpec::Combos(combos));
+    }
+
+    if args.all_combos || mode == MatrixMode::Replay {
+        Ok(MatrixTargetSpec::PowerSet)
+    } else {
+        // Default for live `--mode exec`: O(1) `baseline,time` (2 runs/PR instead of 2^k).
+        Ok(MatrixTargetSpec::Goals(vec![
+            MatrixTarget::Baseline,
+            MatrixTarget::Goal(OptimiseGoal::Time),
+        ]))
+    }
 }

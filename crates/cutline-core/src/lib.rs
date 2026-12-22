@@ -5,6 +5,8 @@ pub mod exit_codes;
 pub mod graph_ir;
 pub mod identifiers;
 pub mod matrix_report;
+pub mod optimise_plan;
+pub mod scope_plan;
 pub mod selection_plan;
 pub mod shard_plan;
 pub mod snapshot_store;
