@@ -1446,11 +1446,7 @@ def render_architecture_flow(cfg: dict[str, Any], totals: dict[str, Any]) -> tup
     theme = cfg["theme"]
     meta = cfg["meta"]
 
-    cache_mib = totals["cache_kib"] / 1024.0 if totals["cache_kib"] > 0 else 1.38
-    subtitle = spec["subtitle_template"].format(
-        cache_mib=f"{cache_mib:.2f}",
-        warm_ms=totals["warm_ms"],
-    )
+    subtitle = spec["subtitle_template"]
 
     connector_svg = (
         '<div class="conn">'
@@ -1482,11 +1478,10 @@ def render_architecture_flow(cfg: dict[str, Any], totals: dict[str, Any]) -> tup
     background: var(--bg-card-2);
     border: 1px solid var(--border-card);
     border-radius: 10px;
-    padding: 20px 20px 18px 20px;
+    padding: 20px 20px 22px 20px;
     display: flex;
     flex-direction: column;
-    justify-content: space-between;
-    min-height: 148px;
+    justify-content: flex-start;
   }}
   .node.focus {{
     border-color: #3A3A44;
@@ -1497,28 +1492,17 @@ def render_architecture_flow(cfg: dict[str, Any], totals: dict[str, Any]) -> tup
     letter-spacing: 0.04em;
   }}
   .node-title {{
-    margin-top: 8px;
+    margin-top: 10px;
     font-size: 15px;
     font-weight: 620;
     color: #ffffff;
     line-height: 1.25;
   }}
   .node-sub {{
-    margin-top: 6px;
+    margin-top: 8px;
     font-size: 12.5px;
     color: var(--ink-2);
-    line-height: 1.35;
-  }}
-  .node-stat {{
-    margin-top: 14px;
-    padding-top: 10px;
-    border-top: 1px solid var(--border-hairline);
-    font-size: 11.5px;
-    color: var(--ink-3);
-    white-space: nowrap;
-  }}
-  .node.focus .node-stat {{
-    color: var(--ink-1);
+    line-height: 1.4;
   }}
   .conn {{
     display: flex;
@@ -1533,53 +1517,37 @@ def render_architecture_flow(cfg: dict[str, Any], totals: dict[str, Any]) -> tup
       <div class="title">{html.escape(spec['title'])}</div>
       <div class="subtitle">{html.escape(subtitle)}</div>
     </div>
-    <div class="hero-kpi">
-      <div class="hero-kpi-val">-{totals['wait_saved_pct']:.1f}%</div>
-      <div class="hero-kpi-sub">average PR wait</div>
-    </div>
   </div>
   <div class="card">
     <div class="flow">
       <div class="node">
-        <div>
-          <div class="step-num mono">01</div>
-          <div class="node-title">Pull Request Diff</div>
-          <div class="node-sub">Changed files + cached graph</div>
-        </div>
-        <div class="node-stat mono">{totals['cache_hit_pct']:.1f}% cache hit</div>
+        <div class="step-num mono">01</div>
+        <div class="node-title">Pull Request Diff</div>
+        <div class="node-sub">Reads changed files and cached graph</div>
       </div>
       {connector_svg}
       <div class="node focus">
-        <div>
-          <div class="step-num mono">02</div>
-          <div class="node-title">Test Impact Analysis</div>
-          <div class="node-sub">Skips untouched tests safely</div>
-        </div>
-        <div class="node-stat mono">-{totals['avg_reduction_sel']:.1f}% selected</div>
+        <div class="step-num mono">02</div>
+        <div class="node-title">Test Impact Analysis</div>
+        <div class="node-sub">Skips untouched tests safely</div>
       </div>
       {connector_svg}
       <div class="node focus">
-        <div>
-          <div class="step-num mono">03</div>
-          <div class="node-title">GitHub Actions Sharding</div>
-          <div class="node-sub">Balances runners automatically</div>
-        </div>
-        <div class="node-stat mono">1.01x avg skew</div>
+        <div class="step-num mono">03</div>
+        <div class="node-title">GitHub Actions Sharding</div>
+        <div class="node-sub">Splits remaining tests across runners</div>
       </div>
       {connector_svg}
       <div class="node">
-        <div>
-          <div class="step-num mono">04</div>
-          <div class="node-title">Native Test Runners</div>
-          <div class="node-sub">cargo · pytest · vitest · go test</div>
-        </div>
-        <div class="node-stat mono">0 server infra</div>
+        <div class="step-num mono">04</div>
+        <div class="node-title">Native Test Runners</div>
+        <div class="node-sub">cargo, pytest, vitest, jest, or go test</div>
       </div>
     </div>
   </div>
   <div class="footer">
     <div class="brand"><span class="brand-mark"></span>{html.escape(meta['brand'])}</div>
-    <div class="foot-note">Modular by design · enable Test Impact Analysis alone, Sharding alone, or both · {html.escape(meta['license'])}</div>
+    <div class="foot-note">Single static Rust binary · state stored in GitHub actions/cache · {html.escape(meta['license'])}</div>
   </div>
 </body>
 </html>"""

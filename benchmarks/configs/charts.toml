@@ -177,9 +177,9 @@ subtitle_template = "{total_prs} locked PRs across {repos_count} open-source rep
 [architecture_flow]
 filename = "architecture-flow.png"
 width = 1120
-height = 416
+height = 376
 title = "How Cutline works"
-subtitle_template = "Runs inside GitHub Actions · zero external servers · {cache_mib} MiB cache · {warm_ms}ms warm analysis"
+subtitle_template = "Runs inside GitHub Actions · zero external servers · enable either module or both"
 
 [[language_groups]]
 name = "Rust"
