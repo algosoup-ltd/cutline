@@ -1,0 +1,17 @@
+[package]
+name = "cutline-matrix"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cutline-core = { path = "../cutline-core" }
+cutline-shard = { path = "../cutline-shard" }
+cutline-tia = { path = "../cutline-tia" }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

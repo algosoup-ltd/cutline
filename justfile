@@ -13,15 +13,15 @@ test:
     cargo test --workspace
 
 arch-check:
-    @echo "Checking strict crate dependency DAG (zero grammars in cutline-tia/cutline-shard, isolated adapters)..."
-    @for core_mod in cutline-tia cutline-shard; do \
+    @echo "Checking strict crate dependency DAG (zero grammars in cutline-tia/cutline-shard/cutline-matrix, isolated adapters)..."
+    @for core_mod in cutline-tia cutline-shard cutline-matrix; do \
         if cargo tree -p "$core_mod" --edges normal 2>/dev/null | grep -E "tree-sitter|cutline-adapter-"; then \
             echo "ERROR: $core_mod must never depend on Tree-sitter grammars or language adapters"; \
             exit 1; \
         fi; \
     done
     @for crate in cutline-adapter-rust cutline-adapter-ts cutline-adapter-python cutline-adapter-go cutline-adapter-generic; do \
-        if cargo tree -p "$crate" --edges normal 2>/dev/null | grep -E "cutline-tia|cutline-shard|cutline-cli"; then \
+        if cargo tree -p "$crate" --edges normal 2>/dev/null | grep -E "cutline-tia|cutline-shard|cutline-matrix|cutline-cli"; then \
             echo "ERROR: $crate must depend only on cutline-core"; \
             exit 1; \
         fi; \

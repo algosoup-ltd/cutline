@@ -1204,3 +1204,138 @@ fn w1c_boulder_split_commands_never_coalesce_to_whole_file_in_ts_or_python() {
             .any(|a| a == "tests/test_boulder.py")
     );
 }
+
+#[test]
+fn w2_matrix_exec_and_replay_ablation_with_100pct_bug_recall_and_worktree_cleanup() {
+    use cutline_core::matrix_report::MatrixMode;
+    use cutline_matrix::{MatrixModule, MatrixRequest, PrSpec, run_matrix};
+    use cutline_shard::{ShardPackOptions, ShardSizing};
+
+    let dir = tempdir().unwrap();
+    init_git_repo(dir.path());
+    fs::create_dir_all(dir.path().join("pkg/math")).unwrap();
+    fs::create_dir_all(dir.path().join("pkg/other")).unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.com/matrixdemo\n\ngo 1.24\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("pkg/math/math.go"),
+        "package math\n\nfunc Double(x int) int { return x * 2 }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("pkg/math/math_test.go"),
+        "package math\n\nimport \"testing\"\n\nfunc TestDouble(t *testing.T) { if Double(3) != 6 { t.Fatal(\"bad\") } }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("pkg/other/other.go"),
+        "package other\n\nfunc One() int { return 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("pkg/other/other_test.go"),
+        "package other\n\nimport \"testing\"\n\nfunc TestOne(t *testing.T) { if One() != 1 { t.Fatal(\"bad\") } }\n",
+    )
+    .unwrap();
+    let c0 = commit_all(dir.path(), "base");
+
+    // PR 1: passing localised change to `pkg/math/math.go`
+    fs::write(
+        dir.path().join("pkg/math/math.go"),
+        "package math\n\nfunc Double(x int) int { return x + x }\n",
+    )
+    .unwrap();
+    let c1 = commit_all(dir.path(), "passing localised edit");
+
+    // PR 2: 0-test-file bug regression in `pkg/math/math.go` (Double returns x * 3!)
+    fs::write(
+        dir.path().join("pkg/math/math.go"),
+        "package math\n\nfunc Double(x int) int { return x * 3 }\n",
+    )
+    .unwrap();
+    let c2 = commit_all(dir.path(), "buggy regression");
+
+    let go = GoAdapter;
+    let generic = GenericFallbackAdapter;
+    let adapters: Vec<&dyn LanguageAdapter> = vec![&go, &generic];
+    let cfg = CutlineConfig::default();
+    let cache_dir = tempdir().unwrap();
+    let cache_path = cache_dir.path().join("graph.bin.zst");
+
+    let prs = vec![
+        PrSpec {
+            base_rev: c0.clone(),
+            head_rev: c1.clone(),
+            label: "PR1 passing".to_owned(),
+        },
+        PrSpec {
+            base_rev: c1,
+            head_rev: c2,
+            label: "PR2 bug regression".to_owned(),
+        },
+    ];
+
+    // 1. Live `exec` mode across `2^2 = 4` combos!
+    let exec_report = run_matrix(&MatrixRequest {
+        repo_root: dir.path(),
+        repo_id: "matrixdemo".to_owned(),
+        prs: prs.clone(),
+        modules: vec![MatrixModule::Tia, MatrixModule::Shard],
+        mode: MatrixMode::Exec,
+        package_filter: None,
+        cache_path: Some(cache_path.clone()),
+        timings_path: None,
+        shard_sizing: ShardSizing::Fixed(2),
+        shard_options: ShardPackOptions::default(),
+        baseline_wall_seconds: None,
+        max_runs: 50,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+
+    assert_eq!(exec_report.summary_rows.len(), 4);
+    assert!(exec_report.disqualified_combos.is_empty());
+    let tia_row = exec_report
+        .summary_rows
+        .iter()
+        .find(|r| r.combo == "tia")
+        .unwrap();
+    assert_eq!(tia_row.failing_prs_total, 1);
+    assert_eq!(tia_row.failing_prs_caught, 1);
+    assert_eq!(tia_row.failing_pr_recall_pct, Some(100.0));
+    assert!(tia_row.avg_reduction_pct >= 49.0);
+    // Every live combo must record exact subprocess commands executed.
+    assert!(!exec_report.prs[0].cells["tia"].commands_executed.is_empty());
+    // RAII worktree cleanup check: only the main working tree may remain.
+    let wt_list = git(dir.path(), &["worktree", "list", "--porcelain"]);
+    assert_eq!(
+        wt_list.matches("worktree ").count(),
+        1,
+        "leaked git worktree: {wt_list}"
+    );
+
+    // 2. Fast `replay` mode must reuse the cached graph incrementally!
+    let replay_report = run_matrix(&MatrixRequest {
+        repo_root: dir.path(),
+        repo_id: "matrixdemo".to_owned(),
+        prs,
+        modules: vec![MatrixModule::Tia, MatrixModule::Shard],
+        mode: MatrixMode::Replay,
+        package_filter: None,
+        cache_path: Some(cache_path),
+        timings_path: None,
+        shard_sizing: ShardSizing::Fixed(2),
+        shard_options: ShardPackOptions::default(),
+        baseline_wall_seconds: Some(120.0),
+        max_runs: 50,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(replay_report.summary_rows.len(), 4);
+    assert!(replay_report.prs[1].cells["tia"].cache_hit);
+}

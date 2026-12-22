@@ -298,10 +298,12 @@ dependencies = [
  "cutline-adapter-rust",
  "cutline-adapter-ts",
  "cutline-core",
+ "cutline-matrix",
  "cutline-shard",
  "cutline-tia",
  "ignore",
  "schemars",
+ "serde",
  "serde_json",
  "tempfile",
 ]
@@ -321,6 +323,19 @@ dependencies = [
  "thiserror",
  "toml",
  "zstd",
+]
+
+[[package]]
+name = "cutline-matrix"
+version = "0.1.0"
+dependencies = [
+ "cutline-core",
+ "cutline-shard",
+ "cutline-tia",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]
