@@ -7,6 +7,10 @@ use thiserror::Error;
 pub const DEFAULT_MAX_CLI_ARG_BYTES: usize = 24_000;
 pub const DEFAULT_COALESCE_FILE_RATIO: f64 = 0.8;
 pub const DEFAULT_COALESCE_MAX_NAMES: usize = 50;
+pub const DEFAULT_SHARD_BOOT_SECONDS: u64 = 45;
+pub const DEFAULT_SHARD_BOULDER_RATIO: f64 = 1.25;
+pub const DEFAULT_SHARD_MIN_MARGINAL_GAIN_PCT: f64 = 10.0;
+pub const DEFAULT_CACHE_MAX_DELTA_FILES: usize = 500;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -37,6 +41,14 @@ pub struct CutlineConfig {
     pub coalesce_file_ratio: f64,
     #[serde(default = "default_coalesce_max_names")]
     pub coalesce_max_names: usize,
+    #[serde(default = "default_shard_boot_seconds")]
+    pub shard_boot_seconds: u64,
+    #[serde(default = "default_shard_boulder_ratio")]
+    pub shard_boulder_ratio: f64,
+    #[serde(default = "default_shard_min_marginal_gain_pct")]
+    pub shard_min_marginal_gain_pct: f64,
+    #[serde(default = "default_cache_max_delta_files")]
+    pub cache_max_delta_files: usize,
 }
 
 fn default_max_cli_arg_bytes() -> usize {
@@ -51,6 +63,22 @@ fn default_coalesce_max_names() -> usize {
     DEFAULT_COALESCE_MAX_NAMES
 }
 
+fn default_shard_boot_seconds() -> u64 {
+    DEFAULT_SHARD_BOOT_SECONDS
+}
+
+fn default_shard_boulder_ratio() -> f64 {
+    DEFAULT_SHARD_BOULDER_RATIO
+}
+
+fn default_shard_min_marginal_gain_pct() -> f64 {
+    DEFAULT_SHARD_MIN_MARGINAL_GAIN_PCT
+}
+
+fn default_cache_max_delta_files() -> usize {
+    DEFAULT_CACHE_MAX_DELTA_FILES
+}
+
 impl Default for CutlineConfig {
     fn default() -> Self {
         Self {
@@ -59,6 +87,10 @@ impl Default for CutlineConfig {
             max_cli_arg_bytes: DEFAULT_MAX_CLI_ARG_BYTES,
             coalesce_file_ratio: DEFAULT_COALESCE_FILE_RATIO,
             coalesce_max_names: DEFAULT_COALESCE_MAX_NAMES,
+            shard_boot_seconds: DEFAULT_SHARD_BOOT_SECONDS,
+            shard_boulder_ratio: DEFAULT_SHARD_BOULDER_RATIO,
+            shard_min_marginal_gain_pct: DEFAULT_SHARD_MIN_MARGINAL_GAIN_PCT,
+            cache_max_delta_files: DEFAULT_CACHE_MAX_DELTA_FILES,
         }
     }
 }
@@ -93,6 +125,26 @@ impl CutlineConfig {
             return Err(ConfigError::InvalidValue {
                 field: "max_cli_arg_bytes",
                 detail: "must be at least 512 bytes".to_owned(),
+            });
+        }
+        if !self.shard_boulder_ratio.is_finite() || self.shard_boulder_ratio <= 1.0 {
+            return Err(ConfigError::InvalidValue {
+                field: "shard_boulder_ratio",
+                detail: "must be finite and > 1.0".to_owned(),
+            });
+        }
+        if !self.shard_min_marginal_gain_pct.is_finite()
+            || !(0.0..=100.0).contains(&self.shard_min_marginal_gain_pct)
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "shard_min_marginal_gain_pct",
+                detail: "must be between 0.0 and 100.0".to_owned(),
+            });
+        }
+        if self.cache_max_delta_files == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "cache_max_delta_files",
+                detail: "must be >= 1".to_owned(),
             });
         }
         for glob in self

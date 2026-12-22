@@ -1,11 +1,13 @@
 mod adapter_registry;
 mod cli_router;
 mod command_executor;
+mod coverage_command;
 mod shard_command;
 mod tia_command;
 
 use clap::Parser;
 use cli_router::{CutlineCli, CutlineCommand};
+use coverage_command::run_coverage_command;
 use cutline_core::cutline_config::CutlineConfig;
 use cutline_core::exit_codes::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE};
 use cutline_core::selection_plan::SelectionPlan;
@@ -32,6 +34,7 @@ fn main() -> ExitCode {
         CutlineCommand::Tia(args) => run_tia_command(&args),
         CutlineCommand::Shard(args) => run_shard_command(&args),
         CutlineCommand::Timings(args) => run_timings_command(&args),
+        CutlineCommand::Coverage(args) => run_coverage_command(&args),
         CutlineCommand::Schema(args) => run_schema_command(&args.target),
     };
 

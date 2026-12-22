@@ -5,7 +5,7 @@ use cutline_adapter_go::GoAdapter;
 use cutline_adapter_python::PythonAdapter;
 use cutline_adapter_rust::RustAdapter;
 use cutline_adapter_ts::TypeScriptAdapter;
-use cutline_core::adapter_contract::LanguageAdapter;
+use cutline_core::adapter_contract::{CommandBuildOptions, LanguageAdapter};
 use cutline_core::cutline_config::CutlineConfig;
 use cutline_core::graph_ir::TestUnit;
 use cutline_core::identifiers::{PackageId, RepoRelPath, TestId};
@@ -301,7 +301,7 @@ fn t6_command_builder_coalesces_above_arg_max_budget() {
         .collect();
     let cfg = CutlineConfig::default();
     let cmds = ts
-        .build_run_command(&ws, &tests, &tests, false, &cfg)
+        .build_run_command(&ws, &tests, &tests, &CommandBuildOptions::subset(), &cfg)
         .unwrap();
     assert_eq!(cmds.len(), 1);
     assert_eq!(cmds[0].args, vec!["exec", "vitest", "run"]);
@@ -817,4 +817,390 @@ fn m3_go_packages_and_init_fail_closed() {
         .status()
         .unwrap();
     assert!(status.success(), "generated go test command must pass");
+}
+
+#[test]
+fn w1a_workspace_scoped_fallback_isolated_foreign_dir_and_ancestor_cache() {
+    // Verifies Gen 1.5 invariants:
+    // 1. Nested lockfile (`web/pnpm-lock.yaml`) or unadapted asset (`web/src/i18n/en.json`)
+    //    widens ONLY `web` (PackageFallback), leaving `server` untouched.
+    // 2. Editing an isolated foreign subproject (`mobile/pubspec.yaml` + `mobile/lib/app.dart`)
+    //    records `UnadaptedDirectory` without nuking `web` or `server`.
+    // 3. Ancestor-aware incremental cache hits across advancing commits and matches a cold build.
+    let dir = tempdir().unwrap();
+    init_git_repo(dir.path());
+
+    fs::create_dir_all(dir.path().join("web/src/i18n")).unwrap();
+    fs::create_dir_all(dir.path().join("server/src")).unwrap();
+    fs::create_dir_all(dir.path().join("mobile/lib")).unwrap();
+
+    fs::write(
+        dir.path().join("web/package.json"),
+        r#"{"name":"web","devDependencies":{"vitest":"^2.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("web/pnpm-lock.yaml"),
+        "lockfileVersion: 9\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("web/src/i18n/en.json"), r#"{"ok":"OK"}"#).unwrap();
+    fs::write(
+        dir.path().join("web/src/math.ts"),
+        "export function double(n: number) { return n * 2; }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("web/src/math.spec.ts"),
+        "import { double } from './math';\nit('doubles', () => { expect(double(2)).toBe(4); });\n",
+    )
+    .unwrap();
+
+    fs::write(
+        dir.path().join("server/package.json"),
+        r#"{"name":"server","devDependencies":{"vitest":"^2.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("server/src/health.ts"),
+        "export function healthy() { return true; }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("server/src/health.spec.ts"),
+        "import { healthy } from './health';\nit('healthy', () => { expect(healthy()).toBe(true); });\n",
+    )
+    .unwrap();
+
+    fs::write(dir.path().join("mobile/pubspec.yaml"), "name: mobile\n").unwrap();
+    fs::write(dir.path().join("mobile/lib/app.dart"), "void main() {}\n").unwrap();
+
+    let c0 = commit_all(dir.path(), "initial monorepo");
+
+    // Commit 1: edit web/src/i18n/en.json -> PackageFallback on `web` ONLY (not `server`).
+    fs::write(dir.path().join("web/src/i18n/en.json"), r#"{"ok":"Okay"}"#).unwrap();
+    let c1 = commit_all(dir.path(), "update web i18n");
+
+    // Commit 2: edit web/pnpm-lock.yaml -> PackageFallback on `web` ONLY (not FullFallback).
+    fs::write(
+        dir.path().join("web/pnpm-lock.yaml"),
+        "lockfileVersion: 9\n# bumped\n",
+    )
+    .unwrap();
+    let c2 = commit_all(dir.path(), "bump web lockfile");
+
+    // Commit 3: edit mobile/lib/app.dart -> isolated foreign subproject, 0 TS tests selected.
+    fs::write(
+        dir.path().join("mobile/lib/app.dart"),
+        "void main() { print('hi'); }\n",
+    )
+    .unwrap();
+    let c3 = commit_all(dir.path(), "edit flutter app");
+
+    // Commit 4: edit web/src/math.ts -> ancestor cache seeded at c0 MUST hit incrementally at c4!
+    fs::write(
+        dir.path().join("web/src/math.ts"),
+        "export function double(n: number) { return n + n; }\n",
+    )
+    .unwrap();
+    let c4 = commit_all(dir.path(), "edit web math");
+
+    let ts = TypeScriptAdapter;
+    let generic = GenericFallbackAdapter;
+    let adapters: Vec<&dyn LanguageAdapter> = vec![&ts, &generic];
+    let cfg = CutlineConfig::default();
+    let cache_path = dir.path().join(".cutline/graph.bin.zst");
+
+    // Seed cache at c0..c1
+    let p1 = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &c0,
+        head_rev: &c1,
+        cache_path: Some(cache_path.clone()),
+        update_cache: true,
+        package_filter: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(p1.mode, SelectionMode::PackageFallback);
+    assert_eq!(p1.fallback_packages, vec![PackageId::new("web")]);
+    assert!(
+        p1.selected_tests
+            .iter()
+            .all(|t| t.package.as_str() == "web")
+    );
+    assert!(!p1.cache_hit);
+
+    // c1..c2 (nested lockfile): PackageFallback on `web` only + ancestor cache HIT!
+    let p2 = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &c1,
+        head_rev: &c2,
+        cache_path: Some(cache_path.clone()),
+        update_cache: true,
+        package_filter: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(p2.mode, SelectionMode::PackageFallback);
+    assert_eq!(p2.fallback_packages, vec![PackageId::new("web")]);
+    assert!(p2.cache_hit);
+
+    // c2..c3 (Flutter mobile): isolated foreign subproject -> Selected with 0 TS tests + UnadaptedDirectory reason.
+    let p3 = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &c2,
+        head_rev: &c3,
+        cache_path: Some(cache_path.clone()),
+        update_cache: false, // deliberately keep cache at c2 to prove multi-commit ancestor jump to c4!
+        package_filter: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(p3.mode, SelectionMode::Selected);
+    assert!(p3.selected_tests.is_empty());
+    assert!(p3.fallback_reasons.iter().any(|r| matches!(
+        r,
+        FallbackReason::UnadaptedDirectory { path } if path.as_str() == "mobile/lib/app.dart"
+    )));
+
+    // c3..c4 with cache still sitting at c2 (2 commits behind!): must hit incrementally and match cold build.
+    let p4_warm = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &c3,
+        head_rev: &c4,
+        cache_path: Some(cache_path),
+        update_cache: true,
+        package_filter: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    let p4_cold = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &c3,
+        head_rev: &c4,
+        cache_path: None,
+        update_cache: false,
+        package_filter: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert!(p4_warm.cache_hit);
+    assert!(p4_warm.cache_delta_files >= 2);
+    assert_eq!(p4_warm.mode, SelectionMode::Selected);
+    assert_eq!(p4_warm.selected_tests, p4_cold.selected_tests);
+    assert_eq!(p4_warm.selected_tests.len(), 1);
+    assert_eq!(
+        p4_warm.selected_tests[0].file.as_str(),
+        "web/src/math.spec.ts"
+    );
+}
+
+#[test]
+fn w1b_gen2_coverage_selects_http_e2e_test_only_on_covered_line_change() {
+    use cutline_core::coverage_report::{merge_into_coverage_index, parse_coverage_py_json};
+    use cutline_core::snapshot_store::{CacheLoadOutcome, CoverageIndex, SnapshotStore};
+
+    let dir = tempdir().unwrap();
+    init_git_repo(dir.path());
+    fs::create_dir_all(dir.path().join("src/app")).unwrap();
+    fs::create_dir_all(dir.path().join("tests")).unwrap();
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/app/routes.py"),
+        "def handle_albums():\n    return {'albums': []}\n\ndef handle_health():\n    return {'ok': True}\n",
+    )
+    .unwrap();
+    // E2E test calls the HTTP server dynamically — ZERO static import of `routes.py`!
+    fs::write(
+        dir.path().join("tests/test_e2e.py"),
+        "def test_albums_http():\n    assert True\n",
+    )
+    .unwrap();
+    let base = commit_all(dir.path(), "base");
+
+    let py = PythonAdapter;
+    let generic = GenericFallbackAdapter;
+    let adapters: Vec<&dyn LanguageAdapter> = vec![&py, &generic];
+    let cfg = CutlineConfig::default();
+    let cache_dir = tempdir().unwrap();
+    let cache_path = cache_dir.path().join("graph.bin.zst");
+
+    // Seed graph cache at `base`, then ingest coverage.py JSON mapping lines 1-2 -> test_albums_http.
+    let _ = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &base,
+        head_rev: &base,
+        cache_path: Some(cache_path.clone()),
+        update_cache: true,
+        package_filter: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+
+    let mut snap = match SnapshotStore::load(&cache_path) {
+        CacheLoadOutcome::Loaded(s) => s,
+        other => panic!("expected loaded snapshot, got {other:?}"),
+    };
+    let discovered: Vec<TestUnit> = snap
+        .fragments
+        .values()
+        .flat_map(|f| f.tests.iter().cloned())
+        .collect();
+    let hits = parse_coverage_py_json(
+        r#"{"files":{"src/app/routes.py":{"contexts":{"1":["tests/test_e2e.py::test_albums_http|run"],"2":["tests/test_e2e.py::test_albums_http|run"]}}}}"#,
+    )
+    .unwrap();
+    let mut cov_idx = CoverageIndex::default();
+    let stats = merge_into_coverage_index(&mut cov_idx, &hits, &discovered);
+    assert_eq!(stats.matched_hits, 2);
+    snap.coverage_index = Some(cov_idx);
+    SnapshotStore::save(&cache_path, &snap).unwrap();
+
+    // Commit 1: edit UNCOVERED line 5 (`handle_health`) -> 0 coverage hits.
+    fs::write(
+        dir.path().join("src/app/routes.py"),
+        "def handle_albums():\n    return {'albums': []}\n\ndef handle_health():\n    return {'ok': 'yes'}\n",
+    )
+    .unwrap();
+    let c_uncovered = commit_all(dir.path(), "edit uncovered route");
+
+    let miss_plan = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &base,
+        head_rev: &c_uncovered,
+        cache_path: Some(cache_path.clone()),
+        update_cache: false,
+        package_filter: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(miss_plan.coverage_hits, 0);
+    assert!(miss_plan.selected_tests.is_empty());
+
+    // Commit 2: edit COVERED line 2 (`handle_albums`) -> Gen 2 coverage selects `test_albums_http`!
+    fs::write(
+        dir.path().join("src/app/routes.py"),
+        "def handle_albums():\n    return {'albums': [1]}\n\ndef handle_health():\n    return {'ok': 'yes'}\n",
+    )
+    .unwrap();
+    let c_covered = commit_all(dir.path(), "edit covered route");
+
+    let hit_plan = analyse_impact(&AnalyseRequest {
+        repo_root: dir.path(),
+        base_rev: &c_uncovered,
+        head_rev: &c_covered,
+        cache_path: Some(cache_path),
+        update_cache: false,
+        package_filter: None,
+        config: &cfg,
+        adapters: &adapters,
+    })
+    .unwrap();
+    assert_eq!(hit_plan.coverage_hits, 1);
+    assert_eq!(hit_plan.selected_tests.len(), 1);
+    assert_eq!(
+        hit_plan.selected_tests[0].symbol_name.as_deref(),
+        Some("test_albums_http")
+    );
+}
+
+#[test]
+fn w1c_boulder_split_commands_never_coalesce_to_whole_file_in_ts_or_python() {
+    use cutline_core::adapter_contract::AdapterMatch;
+    use std::collections::BTreeMap;
+
+    let boulder_ts = RepoRelPath::parse("web/src/boulder.spec.ts").unwrap();
+    let ts_ws = AdapterMatch {
+        adapter_id: "ts".to_owned(),
+        workspace_root: RepoRelPath::parse("web").unwrap(),
+        package_id: PackageId::new("web"),
+        runner: "vitest".to_owned(),
+        metadata: BTreeMap::from([("package_manager".to_owned(), "pnpm".to_owned())]),
+    };
+    let all_ts: Vec<TestUnit> = (0..60)
+        .map(|i| TestUnit {
+            id: TestId::new("ts", &boulder_ts, &format!("handles case ({i})")),
+            adapter: "ts".to_owned(),
+            package: PackageId::new("web"),
+            file: boulder_ts.clone(),
+            symbol_name: Some(format!("handles case ({i})")),
+            filter_token: format!("handles case ({i})"),
+        })
+        .collect();
+    let shard1_ts = &all_ts[0..30];
+    let ts = TypeScriptAdapter;
+    let opts = CommandBuildOptions::with_no_coalesce([boulder_ts]);
+    let specs = ts
+        .build_run_command(&ts_ws, shard1_ts, &all_ts, &opts, &CutlineConfig::default())
+        .unwrap();
+    assert!(!specs.is_empty());
+    assert!(specs.iter().all(|s| !s.coalesced_to_files));
+    assert!(specs[0].args.iter().any(|a| a == "-t"));
+    // Special regex parens `(` must be escaped cleanly.
+    let regex_arg = specs[0]
+        .args
+        .windows(2)
+        .find(|w| w[0] == "-t")
+        .map(|w| w[1].as_str())
+        .unwrap();
+    assert!(regex_arg.contains(r"handles case \(0\)"));
+    assert!(!regex_arg.contains(r"handles case \(59\)"));
+
+    // Verify Python adapter never coalesces a boulder file even when > coalesce_max_names (50).
+    let boulder_py = RepoRelPath::parse("tests/test_boulder.py").unwrap();
+    let py_ws = AdapterMatch {
+        adapter_id: "python".to_owned(),
+        workspace_root: RepoRelPath::repo_root_marker(),
+        package_id: PackageId::new("app"),
+        runner: "pytest".to_owned(),
+        metadata: BTreeMap::new(),
+    };
+    let all_py: Vec<TestUnit> = (0..80)
+        .map(|i| TestUnit {
+            id: TestId::new("python", &boulder_py, &format!("test_case_{i}")),
+            adapter: "python".to_owned(),
+            package: PackageId::new("app"),
+            file: boulder_py.clone(),
+            symbol_name: Some(format!("test_case_{i}")),
+            filter_token: format!("tests/test_boulder.py::test_case_{i}"),
+        })
+        .collect();
+    let shard1_py = &all_py[0..60]; // 60 > default coalesce_max_names (50)!
+    let py = PythonAdapter;
+    let py_opts = CommandBuildOptions::with_no_coalesce([boulder_py]);
+    let py_specs = py
+        .build_run_command(
+            &py_ws,
+            shard1_py,
+            &all_py,
+            &py_opts,
+            &CutlineConfig::default(),
+        )
+        .unwrap();
+    assert!(!py_specs.is_empty());
+    assert!(py_specs.iter().all(|s| !s.coalesced_to_files));
+    assert!(
+        py_specs[0]
+            .args
+            .iter()
+            .any(|a| a == "tests/test_boulder.py::test_case_0")
+    );
+    assert!(
+        !py_specs
+            .iter()
+            .flat_map(|s| s.args.iter())
+            .any(|a| a == "tests/test_boulder.py")
+    );
 }

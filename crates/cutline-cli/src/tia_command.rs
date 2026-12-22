@@ -1,6 +1,7 @@
 use crate::adapter_registry::AdapterRegistry;
 use crate::cli_router::TiaArgs;
 use crate::command_executor::execute_specs;
+use cutline_core::adapter_contract::CommandBuildOptions;
 use cutline_core::cutline_config::CutlineConfig;
 use cutline_core::exit_codes::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE};
 use cutline_core::selection_plan::SelectionMode;
@@ -123,7 +124,13 @@ pub fn run_tia_command(args: &TiaArgs) -> i32 {
                         {
                             continue;
                         }
-                        if let Ok(specs) = adapter.build_run_command(&ws, &[], &[], true, &config) {
+                        if let Ok(specs) = adapter.build_run_command(
+                            &ws,
+                            &[],
+                            &[],
+                            &CommandBuildOptions::full_suite(),
+                            &config,
+                        ) {
                             full_specs.extend(specs);
                         }
                     }

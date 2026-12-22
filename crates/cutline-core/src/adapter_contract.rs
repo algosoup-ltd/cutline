@@ -3,9 +3,40 @@ use crate::graph_ir::{FileFragment, TestUnit};
 use crate::identifiers::{PackageId, RepoRelPath};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use thiserror::Error;
+
+/// Options controlling adapter test-runner command generation.
+///
+/// INVARIANT: Any file present in `no_coalesce_files` (e.g. a boulder file split across multiple
+/// shards by `cutline shard` Level 2) MUST emit exact per-test runner filters instead of
+/// coalescing back to whole-file or whole-package execution.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandBuildOptions {
+    pub run_all: bool,
+    pub no_coalesce_files: BTreeSet<RepoRelPath>,
+}
+
+impl CommandBuildOptions {
+    pub fn full_suite() -> Self {
+        Self {
+            run_all: true,
+            no_coalesce_files: BTreeSet::new(),
+        }
+    }
+
+    pub fn subset() -> Self {
+        Self::default()
+    }
+
+    pub fn with_no_coalesce(files: impl IntoIterator<Item = RepoRelPath>) -> Self {
+        Self {
+            run_all: false,
+            no_coalesce_files: files.into_iter().collect(),
+        }
+    }
+}
 
 /// Error returned by a language adapter during detection, extraction, or command construction.
 #[derive(Debug, Error)]
@@ -64,14 +95,15 @@ pub trait LanguageAdapter: Send + Sync {
         source: &[u8],
     ) -> Result<FileFragment, AdapterError>;
 
-    /// Builds runner commands for either a selected subset or a full fallback run (`run_all = true`).
-    /// Implementations must respect `config.max_cli_arg_bytes` and coalescing thresholds.
+    /// Builds runner commands for either a selected subset or a full fallback run (`options.run_all`).
+    /// Implementations must respect `config.max_cli_arg_bytes`, coalescing thresholds, and
+    /// `options.no_coalesce_files` (chunking into multiple commands instead of coalescing).
     fn build_run_command(
         &self,
         workspace: &AdapterMatch,
         selected_tests: &[TestUnit],
         all_workspace_tests: &[TestUnit],
-        run_all: bool,
+        options: &CommandBuildOptions,
         config: &CutlineConfig,
     ) -> Result<Vec<ExecSpec>, AdapterError>;
 }

@@ -1,14 +1,18 @@
-use cutline_core::adapter_contract::{AdapterError, AdapterMatch, ExecSpec};
+use cutline_core::adapter_contract::{AdapterError, AdapterMatch, CommandBuildOptions, ExecSpec};
 use cutline_core::cutline_config::CutlineConfig;
 use cutline_core::graph_ir::TestUnit;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Builds `vitest run` or `jest` commands scoped to affected spec files with `ARG_MAX` protection.
+///
+/// INVARIANT: Any spec file present in `options.no_coalesce_files` (split boulder file) emits
+/// exact `-t "<escaped-regex>"` commands chunked under `config.max_cli_arg_bytes` so sibling
+/// shards never duplicate the entire boulder file.
 pub fn build_js_test_commands(
     workspace: &AdapterMatch,
     selected_tests: &[TestUnit],
     all_workspace_tests: &[TestUnit],
-    run_all: bool,
+    options: &CommandBuildOptions,
     config: &CutlineConfig,
 ) -> Result<Vec<ExecSpec>, AdapterError> {
     let pkg_manager = workspace
@@ -38,7 +42,7 @@ pub fn build_js_test_commands(
         }
     }
 
-    if run_all {
+    if options.run_all {
         return Ok(vec![ExecSpec {
             adapter_id: "ts".to_owned(),
             package_id: workspace.package_id.clone(),
@@ -55,64 +59,147 @@ pub fn build_js_test_commands(
         return Ok(Vec::new());
     }
 
-    // Collect deduplicated spec file paths relative to `workspace.workspace_root`.
     let ws_prefix = if workspace.workspace_root.is_root_marker() {
         String::new()
     } else {
         format!("{}/", workspace.workspace_root.as_str())
     };
-    let spec_files: Vec<String> = selected_tests
-        .iter()
-        .map(|t| {
-            t.file
-                .as_str()
-                .strip_prefix(&ws_prefix)
-                .unwrap_or(t.file.as_str())
-                .to_owned()
-        })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
 
-    let total_spec_files: usize = all_workspace_tests
-        .iter()
-        .map(|t| t.file.as_str())
-        .collect::<BTreeSet<_>>()
-        .len();
+    // Separate split boulder files (requiring exact `-t` per-test filtering) from normal files.
+    let mut split_by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut normal_files: BTreeSet<String> = BTreeSet::new();
+    let mut normal_test_count = 0usize;
 
-    let approx_arg_bytes: usize = spec_files.iter().map(|f| f.len() + 1).sum();
-    let ratio = if total_spec_files == 0 {
-        1.0
-    } else {
-        spec_files.len() as f64 / total_spec_files as f64
-    };
-
-    if approx_arg_bytes >= config.max_cli_arg_bytes
-        || (total_spec_files >= 5 && ratio >= config.coalesce_file_ratio)
-    {
-        return Ok(vec![ExecSpec {
-            adapter_id: "ts".to_owned(),
-            package_id: workspace.package_id.clone(),
-            working_dir: workspace.workspace_root.clone(),
-            program: pkg_manager.to_owned(),
-            args: base_args,
-            env: BTreeMap::new(),
-            selected_test_count: selected_tests.len(),
-            coalesced_to_files: true,
-        }]);
+    for t in selected_tests {
+        let rel_file = t
+            .file
+            .as_str()
+            .strip_prefix(&ws_prefix)
+            .unwrap_or(t.file.as_str())
+            .to_owned();
+        if options.no_coalesce_files.contains(&t.file) {
+            split_by_file
+                .entry(rel_file)
+                .or_default()
+                .push(t.filter_token.clone());
+        } else {
+            normal_files.insert(rel_file);
+            normal_test_count += 1;
+        }
     }
 
-    let mut args = base_args;
-    args.extend(spec_files);
+    let mut specs: Vec<ExecSpec> = Vec::new();
 
-    Ok(vec![ExecSpec {
-        adapter_id: "ts".to_owned(),
-        package_id: workspace.package_id.clone(),
-        working_dir: workspace.workspace_root.clone(),
-        program: pkg_manager.to_owned(),
-        args,
-        env: BTreeMap::new(),
-        selected_test_count: selected_tests.len(),
-        coalesced_to_files: true,
-    }])
+    if !normal_files.is_empty() {
+        let spec_files: Vec<String> = normal_files.into_iter().collect();
+        let total_spec_files: usize = all_workspace_tests
+            .iter()
+            .map(|t| t.file.as_str())
+            .collect::<BTreeSet<_>>()
+            .len();
+
+        let approx_arg_bytes: usize = spec_files.iter().map(|f| f.len() + 1).sum();
+        let ratio = if total_spec_files == 0 {
+            1.0
+        } else {
+            spec_files.len() as f64 / total_spec_files as f64
+        };
+
+        if options.no_coalesce_files.is_empty()
+            && (approx_arg_bytes >= config.max_cli_arg_bytes
+                || (total_spec_files >= 5 && ratio >= config.coalesce_file_ratio))
+        {
+            specs.push(ExecSpec {
+                adapter_id: "ts".to_owned(),
+                package_id: workspace.package_id.clone(),
+                working_dir: workspace.workspace_root.clone(),
+                program: pkg_manager.to_owned(),
+                args: base_args.clone(),
+                env: BTreeMap::new(),
+                selected_test_count: normal_test_count,
+                coalesced_to_files: true,
+            });
+        } else {
+            // Chunk file args under `max_cli_arg_bytes` so split shards never escalate to whole-suite.
+            for chunk in chunk_strings(&spec_files, config.max_cli_arg_bytes) {
+                let mut args = base_args.clone();
+                args.extend(chunk);
+                specs.push(ExecSpec {
+                    adapter_id: "ts".to_owned(),
+                    package_id: workspace.package_id.clone(),
+                    working_dir: workspace.workspace_root.clone(),
+                    program: pkg_manager.to_owned(),
+                    args,
+                    env: BTreeMap::new(),
+                    selected_test_count: normal_test_count,
+                    coalesced_to_files: true,
+                });
+            }
+        }
+    }
+
+    // Emit exact `-t` regex commands for each split boulder file, chunked under `max_cli_arg_bytes`.
+    for (rel_file, mut tokens) in split_by_file {
+        tokens.sort();
+        tokens.dedup();
+        let escaped: Vec<String> = tokens.iter().map(|t| escape_js_regex(t)).collect();
+        let budget = config
+            .max_cli_arg_bytes
+            .saturating_sub(rel_file.len() + 64)
+            .max(256);
+        for chunk in chunk_strings(&escaped, budget) {
+            let count = chunk.len();
+            let pattern = format!("({})$", chunk.join("|"));
+            let mut args = base_args.clone();
+            args.push(rel_file.clone());
+            args.push("-t".to_owned());
+            args.push(pattern);
+            specs.push(ExecSpec {
+                adapter_id: "ts".to_owned(),
+                package_id: workspace.package_id.clone(),
+                working_dir: workspace.workspace_root.clone(),
+                program: pkg_manager.to_owned(),
+                args,
+                env: BTreeMap::new(),
+                selected_test_count: count,
+                coalesced_to_files: false,
+            });
+        }
+    }
+
+    Ok(specs)
+}
+
+fn chunk_strings(items: &[String], max_bytes: usize) -> Vec<Vec<String>> {
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    let mut current_bytes = 0usize;
+    for item in items {
+        let add = item.len() + 1;
+        if !current.is_empty() && current_bytes + add > max_bytes {
+            chunks.push(current);
+            current = Vec::new();
+            current_bytes = 0;
+        }
+        current_bytes += add;
+        current.push(item.clone());
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+fn escape_js_regex(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(
+            ch,
+            '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }

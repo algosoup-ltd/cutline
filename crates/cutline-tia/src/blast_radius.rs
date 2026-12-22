@@ -1,4 +1,5 @@
 use crate::dependency_graph::DependencyGraph;
+use cutline_core::coverage_report::LineRange;
 use cutline_core::graph_ir::TestUnit;
 use cutline_core::identifiers::{RepoRelPath, TestId};
 use cutline_core::selection_plan::BlastTrace;
@@ -43,6 +44,9 @@ pub struct ImpactSeed {
     /// When `Some`, selects only intra-file symbols inside `path` before deciding whether to
     /// propagate across importers (supports same-file `square()` vs `sqrt()` isolation).
     pub intra_file_only_symbols: Option<BTreeSet<String>>,
+    /// Exact 1-based changed line ranges from `git diff -U0` (used for line-accurate Gen 2 coverage).
+    /// `None` means whole-file match (e.g. file added/deleted/renamed).
+    pub changed_lines: Option<Vec<LineRange>>,
     pub reason: String,
 }
 
@@ -50,6 +54,7 @@ pub struct ImpactSeed {
 pub struct BlastRadiusResult {
     pub selected_tests: BTreeMap<TestId, TestUnit>,
     pub traces: BTreeMap<TestId, BlastTrace>,
+    pub coverage_hits: usize,
 }
 
 /// Computes the minimal safe set of affected tests via symbol-aware reverse BFS over `graph`.
@@ -74,22 +79,37 @@ pub fn compute_blast_radius_with_coverage(
     let mut path_trace: BTreeMap<RepoRelPath, (String, Vec<String>)> = BTreeMap::new();
     let mut queue: VecDeque<RepoRelPath> = VecDeque::new();
 
-    // Seed optional Gen 2 dynamic coverage union for directly modified files.
+    // Seed optional Gen 2 dynamic coverage union for directly modified lines (or full file when unknown).
     if let Some(cov) = coverage_index {
         let test_lookup: BTreeMap<TestId, TestUnit> = graph
             .all_tests()
             .into_iter()
             .map(|t| (t.id.clone(), t))
             .collect();
+        let mut cov_selected: BTreeSet<TestId> = BTreeSet::new();
         for seed in seeds {
             if let Some(spans) = cov.spans_by_file.get(&seed.path) {
                 for span in spans {
+                    let span_range = LineRange::new(span.start_line, span.end_line);
+                    let overlaps = match &seed.changed_lines {
+                        Some(ranges) => ranges.iter().any(|r| r.overlaps(span_range)),
+                        None => true,
+                    };
+                    if !overlaps {
+                        continue;
+                    }
                     for tid in &span.test_ids {
                         if let Some(unit) = test_lookup.get(tid) {
+                            cov_selected.insert(tid.clone());
                             record_test(
                                 unit,
-                                "dynamic coverage overlap (Gen 2)",
-                                &[seed.path.as_str().to_owned()],
+                                "dynamic coverage line overlap (Gen 2)",
+                                &[format!(
+                                    "{}:{}-{}",
+                                    seed.path.as_str(),
+                                    span.start_line,
+                                    span.end_line
+                                )],
                                 &mut result,
                             );
                         }
@@ -97,6 +117,7 @@ pub fn compute_blast_radius_with_coverage(
                 }
             }
         }
+        result.coverage_hits = cov_selected.len();
     }
 
     for seed in seeds {
@@ -740,6 +761,7 @@ mod tests {
             path: album_svc,
             taint: FileTaint::Symbols(BTreeSet::from(["AlbumService".to_owned()])),
             intra_file_only_symbols: None,
+            changed_lines: None,
             reason: "symbol AlbumService modified".to_owned(),
         }];
         let res = compute_blast_radius(&graph, &seeds);
@@ -847,6 +869,7 @@ mod tests {
             path: math,
             taint: FileTaint::Symbols(BTreeSet::from(["square".to_owned()])),
             intra_file_only_symbols: Some(BTreeSet::from(["square".to_owned()])),
+            changed_lines: None,
             reason: "symbol square modified".to_owned(),
         }];
         let res = compute_blast_radius(&graph, &seeds);
@@ -1017,10 +1040,102 @@ mod tests {
             path: layout,
             taint: FileTaint::Symbols(BTreeSet::from(["updateGeometry".to_owned()])),
             intra_file_only_symbols: None,
+            changed_lines: None,
             reason: "updateGeometry modified".to_owned(),
         }];
         let res = compute_blast_radius(&graph, &seeds);
         assert_eq!(res.selected_tests.len(), 1);
         assert!(res.selected_tests.values().any(|t| t.file == mgr_spec));
+    }
+
+    #[test]
+    fn gen2_coverage_intersects_only_modified_line_ranges() {
+        use cutline_core::snapshot_store::{CoverageIndex, LineCoverageSpan};
+
+        let route = RepoRelPath::parse("server/src/routes.ts").unwrap();
+        let e2e = RepoRelPath::parse("web/e2e/albums.spec.ts").unwrap();
+        let pkg = PackageId::new("web");
+        let e2e_tid = TestId::new("ts", &e2e, "creates album via HTTP");
+
+        let mut fragments = BTreeMap::new();
+        fragments.insert(
+            route.clone(),
+            FileFragment {
+                path: route.clone(),
+                package: PackageId::new("server"),
+                language: "ts".to_owned(),
+                file_hash: ContentHash::hash_bytes(b"routes"),
+                top_level_hash: ContentHash::hash_bytes(b""),
+                is_test_file: false,
+                symbols: vec![],
+                tests: vec![],
+                imports: vec![],
+                symbol_refs: vec![],
+                safety_triggers: vec![],
+                parse_degraded: false,
+            },
+        );
+        // Zero static import between `web/e2e/albums.spec.ts` and `server/src/routes.ts`!
+        fragments.insert(
+            e2e.clone(),
+            FileFragment {
+                path: e2e.clone(),
+                package: pkg.clone(),
+                language: "ts".to_owned(),
+                file_hash: ContentHash::hash_bytes(b"e2e"),
+                top_level_hash: ContentHash::hash_bytes(b""),
+                is_test_file: true,
+                symbols: vec![],
+                tests: vec![TestUnit {
+                    id: e2e_tid.clone(),
+                    adapter: "ts".to_owned(),
+                    package: pkg,
+                    file: e2e,
+                    symbol_name: Some("creates album via HTTP".to_owned()),
+                    filter_token: "creates album via HTTP".to_owned(),
+                }],
+                imports: vec![],
+                symbol_refs: vec![],
+                safety_triggers: vec![],
+                parse_degraded: false,
+            },
+        );
+
+        let graph = DependencyGraph::from_fragments(fragments);
+        let cov = CoverageIndex {
+            spans_by_file: BTreeMap::from([(
+                route.clone(),
+                vec![LineCoverageSpan {
+                    start_line: 10,
+                    end_line: 15,
+                    test_ids: vec![e2e_tid.clone()],
+                }],
+            )]),
+        };
+
+        // Modifying uncovered lines 40..=42 must NOT pull the E2E test.
+        let miss_seed = vec![ImpactSeed {
+            path: route.clone(),
+            taint: FileTaint::WholeFile,
+            intra_file_only_symbols: None,
+            changed_lines: Some(vec![LineRange::new(40, 42)]),
+            reason: "uncovered route edited".to_owned(),
+        }];
+        let miss = compute_blast_radius_with_coverage(&graph, &miss_seed, Some(&cov));
+        assert!(miss.selected_tests.is_empty());
+        assert_eq!(miss.coverage_hits, 0);
+
+        // Modifying covered line 12 MUST pull the E2E test despite zero static import edge.
+        let hit_seed = vec![ImpactSeed {
+            path: route,
+            taint: FileTaint::WholeFile,
+            intra_file_only_symbols: None,
+            changed_lines: Some(vec![LineRange::new(12, 12)]),
+            reason: "covered route edited".to_owned(),
+        }];
+        let hit = compute_blast_radius_with_coverage(&graph, &hit_seed, Some(&cov));
+        assert_eq!(hit.selected_tests.len(), 1);
+        assert_eq!(hit.coverage_hits, 1);
+        assert!(hit.selected_tests.contains_key(&e2e_tid));
     }
 }

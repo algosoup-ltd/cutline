@@ -1,7 +1,9 @@
 use crate::adapter_registry::AdapterRegistry;
 use crate::cli_router::{ShardArgs, TimingsAction, TimingsArgs, TimingsIngestArgs};
 use crate::command_executor::execute_specs;
-use cutline_core::adapter_contract::{AdapterMatch, ExecSpec, LanguageAdapter};
+use cutline_core::adapter_contract::{
+    AdapterMatch, CommandBuildOptions, ExecSpec, LanguageAdapter,
+};
 use cutline_core::cutline_config::CutlineConfig;
 use cutline_core::exit_codes::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE};
 use cutline_core::graph_ir::TestUnit;
@@ -10,7 +12,8 @@ use cutline_core::selection_plan::SelectionPlan;
 use cutline_core::step_summary::{render_shard_summary, write_shard_summary_if_enabled};
 use cutline_core::timing_report::{parse_ctrf_json, parse_go_test_json, parse_junit_xml};
 use cutline_shard::{
-    ShardSizing, TimingLoadOutcome, TimingStore, pack_shards, render_gha_matrix_json,
+    ShardPackOptions, ShardSizing, TimingLoadOutcome, TimingStore, pack_shards_with_options,
+    render_gha_matrix_json,
 };
 use ignore::WalkBuilder;
 use std::fs;
@@ -88,7 +91,18 @@ pub fn run_shard_command(args: &ShardArgs) -> i32 {
         }
     };
 
-    let mut plan = pack_shards(&tests_to_pack, &store, sizing);
+    let pack_opts = ShardPackOptions {
+        boot_overhead_ms: args
+            .boot_seconds
+            .unwrap_or(config.shard_boot_seconds)
+            .saturating_mul(1000),
+        boulder_ratio: args.boulder_ratio.unwrap_or(config.shard_boulder_ratio),
+        min_marginal_gain_pct: args
+            .min_marginal_gain_pct
+            .unwrap_or(config.shard_min_marginal_gain_pct),
+    };
+    let mut plan = pack_shards_with_options(&tests_to_pack, &store, sizing, pack_opts);
+    let build_opts = CommandBuildOptions::with_no_coalesce(plan.split_boulder_files.clone());
 
     // Populate per-shard runner commands via owning adapters.
     for shard in &mut plan.shards {
@@ -97,6 +111,7 @@ pub fn run_shard_command(args: &ShardArgs) -> i32 {
             &workspaces,
             &shard.tests,
             &all_workspace_tests,
+            &build_opts,
             &config,
         ) {
             Ok(cmds) => shard.commands = cmds,
@@ -388,6 +403,7 @@ fn build_shard_commands(
     workspaces: &[AdapterMatch],
     shard_tests: &[TestUnit],
     all_tests: &[TestUnit],
+    options: &CommandBuildOptions,
     config: &CutlineConfig,
 ) -> Result<Vec<ExecSpec>, String> {
     let mut commands = Vec::new();
@@ -409,7 +425,7 @@ fn build_shard_commands(
             .cloned()
             .collect();
         let specs = adapter
-            .build_run_command(ws, &ws_shard, &ws_all, false, config)
+            .build_run_command(ws, &ws_shard, &ws_all, options, config)
             .map_err(|e| format!("failed building shard command for {}: {e}", ws.package_id))?;
         commands.extend(specs);
     }

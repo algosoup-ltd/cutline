@@ -17,6 +17,8 @@ pub enum CutlineCommand {
     Shard(ShardArgs),
     /// Ingest JUnit XML, CTRF JSON, or `go test -json` reports into `.cutline/timings.bin.zst`.
     Timings(TimingsArgs),
+    /// Ingest dynamic per-test coverage reports into `.cutline/graph.bin.zst` (Gen 2 hybrid TIA).
+    Coverage(CoverageArgs),
     /// Emit JSON schemas for Cutline's public contracts (`selection-plan`, `shard-plan`, `config`).
     Schema(SchemaArgs),
 }
@@ -99,6 +101,18 @@ pub struct ShardArgs {
     #[arg(long, default_value_t = 8)]
     pub max_shards: usize,
 
+    /// Fixed runner boot/setup overhead in seconds for boot-aware `--shards auto` (defaults to cutline.toml / 45s).
+    #[arg(long)]
+    pub boot_seconds: Option<u64>,
+
+    /// Boulder-splitting threshold multiplier (`file_duration > ratio * budget` splits file to per-test units).
+    #[arg(long)]
+    pub boulder_ratio: Option<f64>,
+
+    /// Minimum marginal wall-clock gain (%) required to add another shard under `--shards auto`.
+    #[arg(long)]
+    pub min_marginal_gain_pct: Option<f64>,
+
     /// 1-based shard index to execute or inspect (`1..=N`).
     #[arg(long)]
     pub index: Option<usize>,
@@ -157,6 +171,53 @@ pub struct TimingsIngestArgs {
     /// `go test -json` NDJSON report file path(s).
     #[arg(long)]
     pub go_json: Vec<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct CoverageArgs {
+    #[command(subcommand)]
+    pub action: CoverageAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CoverageAction {
+    /// Merge per-test coverage reports into `.cutline/graph.bin.zst` for Gen 2 hybrid TIA.
+    Ingest(CoverageIngestArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct CoverageIngestArgs {
+    /// Path to target repository (default: current directory).
+    #[arg(long, default_value = ".")]
+    pub repo: PathBuf,
+
+    /// Path to binary graph cache snapshot (default: `<repo>/.cutline/graph.bin.zst`).
+    #[arg(long)]
+    pub cache: Option<PathBuf>,
+
+    /// `coverage json --show-contexts` report file path(s) (Python pytest-cov).
+    #[arg(long)]
+    pub coverage_py_json: Vec<PathBuf>,
+
+    /// LCOV `.info` report file path(s) (with `TN:` test names or `--test-key`).
+    #[arg(long)]
+    pub lcov: Vec<PathBuf>,
+
+    /// Per-test Vitest/Istanbul JSON report file path(s).
+    #[arg(long)]
+    pub istanbul_json: Vec<PathBuf>,
+
+    /// `go test -coverprofile` file path(s) (requires `--test-key`).
+    #[arg(long)]
+    pub go_cover: Vec<PathBuf>,
+
+    /// Default test key for single-test `--lcov` or `--go-cover` profiles.
+    #[arg(long)]
+    pub test_key: Option<String>,
+
+    /// Go module path prefix to strip from `--go-cover` file paths (e.g. `example.com/demo`).
+    #[arg(long)]
+    pub go_module: Option<String>,
 }
 
 #[derive(Debug, Args)]

@@ -1,4 +1,5 @@
 pub mod adapter_contract;
+pub mod coverage_report;
 pub mod cutline_config;
 pub mod exit_codes;
 pub mod graph_ir;

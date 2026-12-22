@@ -8,7 +8,7 @@ use std::path::Path;
 use thiserror::Error;
 
 pub const TIMING_STORE_MAGIC: &[u8; 4] = b"CTTM";
-pub const TIMING_STORE_SCHEMA_VERSION: u32 = 1;
+pub const TIMING_STORE_SCHEMA_VERSION: u32 = 2;
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 const DEFAULT_COLD_TEST_MS: u64 = 1000;
 
@@ -26,7 +26,23 @@ pub enum TimingStoreError {
     CompressFailed(String),
 }
 
-/// Exponentially weighted moving average (EWMA) execution telemetry for one test or test file.
+/// Source tier used to estimate a test's execution duration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimingSource {
+    Exact,
+    FileMedian,
+    DirectoryMedian,
+    GlobalP75,
+    ColdDefault,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimingEstimate {
+    pub duration_ms: u64,
+    pub source: TimingSource,
+}
+
+/// Exponentially weighted moving average (EWMA) execution telemetry for one test.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimingEntry {
     pub ewma_ms: u64,
@@ -40,6 +56,10 @@ pub struct TimingEntry {
 pub struct TimingStore {
     pub schema_version: u32,
     pub entries: BTreeMap<String, TimingEntry>,
+    #[serde(default)]
+    pub file_medians: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub dir_medians: BTreeMap<String, u64>,
 }
 
 #[derive(Debug)]
@@ -54,19 +74,36 @@ impl TimingStore {
         Self {
             schema_version: TIMING_STORE_SCHEMA_VERSION,
             entries: BTreeMap::new(),
+            file_medians: BTreeMap::new(),
+            dir_medians: BTreeMap::new(),
         }
     }
 
-    /// Updates EWMA durations and failure history from normalised JUnit / CTRF / Go JSON records.
+    /// Updates EWMA durations, failure history, and file/directory fallback medians from
+    /// normalised JUnit / CTRF / Go JSON records.
     pub fn ingest(&mut self, records: &[TimingRecord]) {
         self.schema_version = TIMING_STORE_SCHEMA_VERSION;
+        let mut by_file_samples: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        let mut by_dir_samples: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+
         for rec in records {
             let duration = rec.duration_ms.max(1);
             let mut keys = vec![rec.test_name.clone()];
             if let Some(ref cls) = rec.classname {
                 keys.push(format!("{cls}::{}", rec.test_name));
                 keys.push(format!("{cls} > {}", rec.test_name));
-                keys.push(cls.clone());
+                by_file_samples
+                    .entry(cls.clone())
+                    .or_default()
+                    .push(duration);
+                if let Some((dir, _)) = cls.rsplit_once('/')
+                    && !dir.is_empty()
+                {
+                    by_dir_samples
+                        .entry(dir.to_owned())
+                        .or_default()
+                        .push(duration);
+                }
             }
             for key in keys {
                 self.entries
@@ -89,53 +126,115 @@ impl TimingStore {
                     });
             }
         }
+
+        for (file, mut vals) in by_file_samples {
+            vals.sort_unstable();
+            let med = vals[vals.len() / 2].max(1);
+            self.file_medians
+                .entry(file)
+                .and_modify(|prev| {
+                    *prev = ((*prev as f64 * 0.7) + (med as f64 * 0.3)).round() as u64;
+                })
+                .or_insert(med);
+        }
+        for (dir, mut vals) in by_dir_samples {
+            vals.sort_unstable();
+            let med = vals[vals.len() / 2].max(1);
+            self.dir_medians
+                .entry(dir)
+                .and_modify(|prev| {
+                    *prev = ((*prev as f64 * 0.7) + (med as f64 * 0.3)).round() as u64;
+                })
+                .or_insert(med);
+        }
     }
 
     /// Computes p75 fallback duration so unseen/new tests receive a realistic conservative estimate
     /// rather than 0ms (which would stack brand-new slow tests onto Shard 1).
-    pub fn p75_duration_ms(&self) -> u64 {
+    pub fn p75_duration_ms(&self) -> Option<u64> {
         if self.entries.is_empty() {
-            return DEFAULT_COLD_TEST_MS;
+            return None;
         }
         let mut vals: Vec<u64> = self.entries.values().map(|e| e.ewma_ms.max(1)).collect();
         vals.sort_unstable();
         let idx = ((vals.len() - 1) * 3) / 4;
-        vals[idx]
+        Some(vals[idx])
     }
 
-    /// Estimates execution duration for `test`, returning `(duration_ms, cache_hit)`.
-    /// Always checks file-qualified keys before bare test names so common titles like `"works"`
-    /// across different spec files never collide.
-    pub fn estimate_test_ms(&self, test: &TestUnit, fallback_ms: u64) -> (u64, bool) {
+    /// Hierarchical duration lookup:
+    /// 1. Exact per-test key (`test.id`, `file::symbol`, `file > symbol`, `file::filter_token`, bare token/symbol)
+    /// 2. Same-file median (`file_medians`)
+    /// 3. Same-directory median (`dir_medians`)
+    /// 4. Global store `p75`
+    /// 5. Cold default (`1000 ms`)
+    pub fn estimate_test(&self, test: &TestUnit, global_p75: Option<u64>) -> TimingEstimate {
         if let Some(entry) = self.entries.get(test.id.as_str()) {
-            return (entry.ewma_ms.max(1), true);
+            return TimingEstimate {
+                duration_ms: entry.ewma_ms.max(1),
+                source: TimingSource::Exact,
+            };
         }
         if let Some(ref sym) = test.symbol_name {
             let file_sym = format!("{}::{sym}", test.file.as_str());
             if let Some(entry) = self.entries.get(&file_sym) {
-                return (entry.ewma_ms.max(1), true);
+                return TimingEstimate {
+                    duration_ms: entry.ewma_ms.max(1),
+                    source: TimingSource::Exact,
+                };
             }
             let file_gt = format!("{} > {sym}", test.file.as_str());
             if let Some(entry) = self.entries.get(&file_gt) {
-                return (entry.ewma_ms.max(1), true);
+                return TimingEstimate {
+                    duration_ms: entry.ewma_ms.max(1),
+                    source: TimingSource::Exact,
+                };
             }
         }
         let file_tok = format!("{}::{}", test.file.as_str(), test.filter_token);
         if let Some(entry) = self.entries.get(&file_tok) {
-            return (entry.ewma_ms.max(1), true);
-        }
-        if let Some(entry) = self.entries.get(test.file.as_str()) {
-            return (entry.ewma_ms.max(1), true);
+            return TimingEstimate {
+                duration_ms: entry.ewma_ms.max(1),
+                source: TimingSource::Exact,
+            };
         }
         if let Some(entry) = self.entries.get(test.filter_token.as_str()) {
-            return (entry.ewma_ms.max(1), true);
+            return TimingEstimate {
+                duration_ms: entry.ewma_ms.max(1),
+                source: TimingSource::Exact,
+            };
         }
         if let Some(ref sym) = test.symbol_name
             && let Some(entry) = self.entries.get(sym.as_str())
         {
-            return (entry.ewma_ms.max(1), true);
+            return TimingEstimate {
+                duration_ms: entry.ewma_ms.max(1),
+                source: TimingSource::Exact,
+            };
         }
-        (fallback_ms.max(1), false)
+        if let Some(&med) = self.file_medians.get(test.file.as_str()) {
+            return TimingEstimate {
+                duration_ms: med.max(1),
+                source: TimingSource::FileMedian,
+            };
+        }
+        if let Some(parent) = test.file.parent_dir()
+            && let Some(&med) = self.dir_medians.get(parent.as_str())
+        {
+            return TimingEstimate {
+                duration_ms: med.max(1),
+                source: TimingSource::DirectoryMedian,
+            };
+        }
+        if let Some(p75) = global_p75 {
+            return TimingEstimate {
+                duration_ms: p75.max(1),
+                source: TimingSource::GlobalP75,
+            };
+        }
+        TimingEstimate {
+            duration_ms: DEFAULT_COLD_TEST_MS,
+            source: TimingSource::ColdDefault,
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<usize, TimingStoreError> {

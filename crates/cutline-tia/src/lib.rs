@@ -9,9 +9,12 @@ use crate::blast_radius::{FileTaint, ImpactSeed, compute_blast_radius_with_cover
 use crate::boundary_propagator::evaluate_boundaries;
 use crate::dependency_graph::DependencyGraph;
 use crate::fail_closed_guard::FailClosedGuard;
-use crate::git_diff_reader::{ChangeKind, ChangedFile, GitDiffReader, GitError};
+use crate::git_diff_reader::{ChangeKind, GitDiffReader, GitError};
 use crate::symbol_differ::{FileDiffOutcome, diff_fragments};
-use cutline_core::adapter_contract::{AdapterError, AdapterMatch, ExecSpec, LanguageAdapter};
+use cutline_core::adapter_contract::{
+    AdapterError, AdapterMatch, CommandBuildOptions, ExecSpec, LanguageAdapter,
+};
+use cutline_core::coverage_report::LineRange;
 use cutline_core::cutline_config::CutlineConfig;
 use cutline_core::graph_ir::{FileFragment, TestUnit};
 use cutline_core::identifiers::{PackageId, RepoRelPath, SymbolId};
@@ -49,8 +52,8 @@ pub struct AnalyseRequest<'a> {
 /// Runs standalone, language-agnostic Test Impact Analysis over `base_rev..head_rev`.
 ///
 /// INVARIANT: Any ambiguity (shallow clone, corrupt cache that cannot be rebuilt, lockfile/config
-/// changes, parse errors, unadapted languages) fails closed to package or full-suite fallback with
-/// explicit `fallback_reasons`.
+/// changes, parse errors, unadapted FFI/root languages) fails closed to package or full-suite
+/// fallback with explicit `fallback_reasons`.
 pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaError> {
     let started = Instant::now();
     let guard = FailClosedGuard::from_config(req.config);
@@ -109,27 +112,24 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
     };
 
     // Diff from `merge_base..head` (three-dot PR semantics) so unrelated commits that landed on
-    // `base` after the PR branched never pollute the PR's blast radius or trigger false lockfile fallbacks.
+    // `base` after the PR branched never pollute the PR's blast radius or trigger false fallbacks.
     let diff_entries = GitDiffReader::diff_files(req.repo_root, &merge_base, &resolved_head)?;
     let changed_files: Vec<RepoRelPath> = diff_entries.iter().map(|c| c.path.clone()).collect();
+    let changed_lines_by_file: BTreeMap<RepoRelPath, Vec<LineRange>> =
+        GitDiffReader::diff_changed_lines(req.repo_root, &merge_base, &resolved_head)
+            .unwrap_or_default();
 
-    // 3. Load cached graph snapshot or index repository at `head` in parallel.
+    // 3. Load cached graph snapshot (with ancestor incremental delta sync) or index cold at `head`.
     let mut cache_warnings: Vec<FallbackReason> = Vec::new();
-    let (mut graph, cache_was_hit, coverage_index) = load_or_build_graph(
-        req,
-        &workspaces,
-        &merge_base,
-        &resolved_head,
-        &diff_entries,
-        &mut cache_warnings,
-    )?;
+    let (graph, cache_was_hit, cache_delta_files, coverage_index) =
+        load_or_build_graph(req, &workspaces, &resolved_head, &mut cache_warnings)?;
 
     let all_tests = graph.all_tests();
     let total_discovered_tests = all_tests.len();
 
-    // Persist snapshot when requested (e.g. cold start or default-branch build).
+    // Persist refreshed snapshot at `resolved_head` when requested so subsequent PRs hit warm.
     if req.update_cache
-        && !cache_was_hit
+        && (!cache_was_hit || cache_delta_files > 0)
         && let Some(ref cache_path) = req.cache_path
     {
         let snapshot = GraphSnapshot {
@@ -142,11 +142,27 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
         let _ = SnapshotStore::save(cache_path, &snapshot);
     }
 
-    // 4. Evaluate global fail-closed triggers before fine-grained graph traversal.
+    // 4. Evaluate global fail-closed triggers and workspace-scoped lockfiles before graph traversal.
     let mut global_reasons: Vec<FallbackReason> = Vec::new();
+    let mut pre_fallback_packages: BTreeSet<PackageId> = BTreeSet::new();
+    let mut pre_package_reasons: Vec<FallbackReason> = Vec::new();
+
     for entry in &diff_entries {
         if let Some(reason) = guard.check_global_trigger(&entry.path) {
             global_reasons.push(reason);
+            continue;
+        }
+        if guard.is_lockfile(&entry.path) {
+            if let Some(enclosing_ws) = find_enclosing_subdir_workspace(&workspaces, &entry.path) {
+                pre_fallback_packages.insert(enclosing_ws.package_id.clone());
+                pre_package_reasons.push(FallbackReason::LockfileChanged {
+                    path: entry.path.clone(),
+                });
+            } else {
+                global_reasons.push(FallbackReason::LockfileChanged {
+                    path: entry.path.clone(),
+                });
+            }
         }
     }
 
@@ -175,6 +191,9 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
             skipped_tests: skipped,
             reduction_pct,
             analysis_ms: started.elapsed().as_millis() as u64,
+            cache_hit: cache_was_hit,
+            cache_delta_files,
+            coverage_hits: 0,
             traces: Vec::new(),
             commands,
         });
@@ -184,16 +203,14 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
     let mut seeds: Vec<ImpactSeed> = Vec::new();
     let mut changed_symbols: Vec<SymbolId> = Vec::new();
     let mut head_fragments_for_boundary: Vec<FileFragment> = Vec::new();
-    let mut updated_fragments: Vec<FileFragment> = Vec::new();
-    let mut deleted_paths: Vec<RepoRelPath> = Vec::new();
+    let mut informational_reasons: Vec<FallbackReason> = Vec::new();
+    let has_adapted_workspaces = workspaces.iter().any(|w| w.adapter_id != "generic");
 
     for entry in &diff_entries {
-        if guard.is_non_runtime_doc(&entry.path) {
+        if guard.is_non_runtime_doc(&entry.path) || guard.is_lockfile(&entry.path) {
             continue;
         }
 
-        // If a package filter is active, ignore changes outside the filtered package unless
-        // they hit a global trigger (already checked above).
         let Some((adapter, workspace)) =
             select_adapter_for_path(req.adapters, &workspaces, &entry.path)
         else {
@@ -205,6 +222,31 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
             continue;
         };
 
+        // When falling through to `"generic"`, scope the fallback to the narrowest enclosing
+        // subdirectory adapted workspace (if one exists) rather than blowing up the whole repo.
+        let effective_workspace: AdapterMatch = if adapter.id() == "generic" {
+            if let Some(enclosing) = find_enclosing_subdir_workspace(&workspaces, &entry.path) {
+                AdapterMatch {
+                    adapter_id: "generic".to_owned(),
+                    workspace_root: enclosing.workspace_root.clone(),
+                    package_id: enclosing.package_id.clone(),
+                    runner: "none".to_owned(),
+                    metadata: BTreeMap::new(),
+                }
+            } else if has_adapted_workspaces
+                && is_isolated_foreign_subproject(req.repo_root, &entry.path, &workspaces)
+            {
+                informational_reasons.push(FallbackReason::UnadaptedDirectory {
+                    path: entry.path.clone(),
+                });
+                continue;
+            } else {
+                workspace.clone()
+            }
+        } else {
+            workspace.clone()
+        };
+
         let base_path = match &entry.kind {
             ChangeKind::Renamed { from } => from,
             _ => &entry.path,
@@ -213,27 +255,32 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
         let head_bytes = GitDiffReader::read_blob(req.repo_root, &resolved_head, &entry.path)?;
 
         let base_frag = match base_bytes {
-            Some(ref bytes) => {
-                Some(adapter.extract_fragment(req.repo_root, workspace, base_path, bytes)?)
-            }
+            Some(ref bytes) => Some(adapter.extract_fragment(
+                req.repo_root,
+                &effective_workspace,
+                base_path,
+                bytes,
+            )?),
             None => None,
         };
         let head_frag = match head_bytes {
-            Some(ref bytes) => {
-                Some(adapter.extract_fragment(req.repo_root, workspace, &entry.path, bytes)?)
-            }
+            Some(ref bytes) => Some(adapter.extract_fragment(
+                req.repo_root,
+                &effective_workspace,
+                &entry.path,
+                bytes,
+            )?),
             None => None,
         };
 
         if let Some(ref hf) = head_frag {
             head_fragments_for_boundary.push(hf.clone());
-            updated_fragments.push(hf.clone());
-        } else {
-            deleted_paths.push(entry.path.clone());
         }
-        if let ChangeKind::Renamed { ref from } = entry.kind {
-            deleted_paths.push(from.clone());
-        }
+
+        let file_lines = match entry.kind {
+            ChangeKind::Modified => changed_lines_by_file.get(&entry.path).cloned(),
+            ChangeKind::Added | ChangeKind::Deleted | ChangeKind::Renamed { .. } => None,
+        };
 
         match diff_fragments(base_frag.as_ref(), head_frag.as_ref()) {
             FileDiffOutcome::NoSemanticChange => {}
@@ -242,6 +289,7 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
                     path: entry.path.clone(),
                     taint: FileTaint::WholeFile,
                     intra_file_only_symbols: None,
+                    changed_lines: file_lines,
                     reason,
                 });
             }
@@ -264,6 +312,7 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
                         path: entry.path.clone(),
                         taint: FileTaint::Symbols(names),
                         intra_file_only_symbols: None,
+                        changed_lines: file_lines,
                         reason: format!("exported symbol(s) changed in {}", entry.path),
                     });
                 } else {
@@ -271,6 +320,7 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
                         path: entry.path.clone(),
                         taint: FileTaint::Symbols(names.clone()),
                         intra_file_only_symbols: Some(names),
+                        changed_lines: file_lines,
                         reason: format!("symbol(s) changed in {}", entry.path),
                     });
                 }
@@ -278,25 +328,12 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
         }
     }
 
-    // Apply head delta to cached graph so traversal sees new imports/tests accurately.
-    if cache_was_hit && (!updated_fragments.is_empty() || !deleted_paths.is_empty()) {
-        graph.apply_delta(updated_fragments, &deleted_paths);
-        if req.update_cache
-            && let Some(ref cache_path) = req.cache_path
-        {
-            let refreshed = GraphSnapshot {
-                schema_version: SNAPSHOT_SCHEMA_VERSION,
-                git_rev: resolved_head.clone(),
-                workspaces: workspaces.clone(),
-                fragments: graph.fragments.clone(),
-                coverage_index: coverage_index.clone(),
-            };
-            let _ = SnapshotStore::save(cache_path, &refreshed);
-        }
-    }
-
     // 6. Evaluate adapter safety triggers & cross-language boundaries.
-    let all_packages: Vec<PackageId> = workspaces.iter().map(|w| w.package_id.clone()).collect();
+    let all_packages: Vec<PackageId> = workspaces
+        .iter()
+        .filter(|w| w.adapter_id != "generic")
+        .map(|w| w.package_id.clone())
+        .collect();
     let boundary_refs: Vec<&FileFragment> = head_fragments_for_boundary.iter().collect();
     let boundary = evaluate_boundaries(&boundary_refs, &all_packages);
 
@@ -327,6 +364,9 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
             skipped_tests: skipped,
             reduction_pct,
             analysis_ms: started.elapsed().as_millis() as u64,
+            cache_hit: cache_was_hit,
+            cache_delta_files,
+            coverage_hits: 0,
             traces: Vec::new(),
             commands,
         });
@@ -337,6 +377,7 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
             path: extra_path,
             taint: FileTaint::WholeFile,
             intra_file_only_symbols: None,
+            changed_lines: None,
             reason: "adapter file-scope invalidation".to_owned(),
         });
     }
@@ -362,14 +403,17 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
                 path,
                 taint: FileTaint::WholeFile,
                 intra_file_only_symbols: None,
+                changed_lines: None,
                 reason: format!("adapter directory-scope invalidation ({extra_dir})"),
             });
         }
     }
 
-    // 7. Run symbol-aware reverse transitive closure (+ optional Gen 2 coverage union) + merge package fallbacks.
+    // 7. Run symbol-aware reverse transitive closure (+ optional Gen 2 line coverage union)
+    //    and merge workspace/package fallbacks.
     let mut blast = compute_blast_radius_with_coverage(&graph, &seeds, coverage_index.as_ref());
-    let fallback_packages = boundary.fallback_packages;
+    let mut fallback_packages = boundary.fallback_packages;
+    fallback_packages.extend(pre_fallback_packages);
     for pkg in &fallback_packages {
         for test in graph.tests_in_package(pkg) {
             blast.selected_tests.entry(test.id.clone()).or_insert(test);
@@ -388,7 +432,9 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
     };
 
     let mut fallback_reasons = cache_warnings;
+    fallback_reasons.extend(pre_package_reasons);
     fallback_reasons.extend(boundary.package_fallback_reasons);
+    fallback_reasons.extend(informational_reasons);
 
     let commands = build_commands_for_plan(
         req,
@@ -416,6 +462,9 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
         skipped_tests,
         reduction_pct,
         analysis_ms: started.elapsed().as_millis() as u64,
+        cache_hit: cache_was_hit,
+        cache_delta_files,
+        coverage_hits: blast.coverage_hits,
         traces,
         commands,
     })
@@ -424,28 +473,86 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
 fn load_or_build_graph(
     req: &AnalyseRequest<'_>,
     workspaces: &[AdapterMatch],
-    resolved_base: &str,
     resolved_head: &str,
-    diff_entries: &[ChangedFile],
     cache_warnings: &mut Vec<FallbackReason>,
-) -> Result<(DependencyGraph, bool, Option<CoverageIndex>), TiaError> {
+) -> Result<(DependencyGraph, bool, usize, Option<CoverageIndex>), TiaError> {
+    let mut preserved_coverage: Option<CoverageIndex> = None;
+
     if let Some(ref cache_path) = req.cache_path {
         match SnapshotStore::load(cache_path) {
-            CacheLoadOutcome::Loaded(snapshot)
-                if snapshot.git_rev == resolved_base || snapshot.git_rev == resolved_head =>
-            {
-                // Warm cache hit! If cached at `base`, caller applies `diff_entries` delta to reach `head`.
-                let graph = DependencyGraph::from_fragments(snapshot.fragments);
-                if snapshot.git_rev == resolved_base && diff_entries.is_empty() {
-                    return Ok((graph, true, snapshot.coverage_index));
+            CacheLoadOutcome::Loaded(snapshot) => {
+                preserved_coverage = snapshot.coverage_index.clone();
+                if snapshot.git_rev == resolved_head && snapshot.workspaces == workspaces {
+                    let graph = DependencyGraph::from_fragments(snapshot.fragments);
+                    return Ok((graph, true, 0, snapshot.coverage_index));
                 }
-                // Keep graph ready for delta application in step 5.
-                return Ok((graph, true, snapshot.coverage_index));
+
+                // Ancestor-aware incremental delta sync: patch the cached graph from any known
+                // commit `snapshot.git_rev..resolved_head` unless workspace manifests changed or
+                // the delta exceeds `cache_max_delta_files`.
+                if snapshot.workspaces == workspaces
+                    && GitDiffReader::resolve_commit(req.repo_root, &snapshot.git_rev).is_ok()
+                    && let Ok(delta) =
+                        GitDiffReader::diff_files(req.repo_root, &snapshot.git_rev, resolved_head)
+                    && delta.len() <= req.config.cache_max_delta_files
+                    && !delta.iter().any(|c| is_workspace_manifest(&c.path))
+                {
+                    let delta_count = delta.len();
+                    let mut graph = DependencyGraph::from_fragments(snapshot.fragments);
+                    let mut deleted_paths: Vec<RepoRelPath> = Vec::new();
+                    let mut extract_targets: Vec<(
+                        &dyn LanguageAdapter,
+                        &AdapterMatch,
+                        RepoRelPath,
+                    )> = Vec::new();
+
+                    for change in &delta {
+                        match &change.kind {
+                            ChangeKind::Deleted => {
+                                deleted_paths.push(change.path.clone());
+                            }
+                            ChangeKind::Renamed { from } => {
+                                deleted_paths.push(from.clone());
+                                if let Some((adapter, ws)) =
+                                    select_adapter_for_path(req.adapters, workspaces, &change.path)
+                                    && adapter.id() != "generic"
+                                {
+                                    extract_targets.push((adapter, ws, change.path.clone()));
+                                }
+                            }
+                            ChangeKind::Added | ChangeKind::Modified => {
+                                if let Some((adapter, ws)) =
+                                    select_adapter_for_path(req.adapters, workspaces, &change.path)
+                                    && adapter.id() != "generic"
+                                {
+                                    extract_targets.push((adapter, ws, change.path.clone()));
+                                }
+                            }
+                        }
+                    }
+
+                    let extracted: Result<Vec<Option<FileFragment>>, TiaError> = extract_targets
+                        .par_iter()
+                        .map(|(adapter, ws, path)| {
+                            let Some(bytes) =
+                                GitDiffReader::read_blob(req.repo_root, resolved_head, path)?
+                            else {
+                                return Ok(None);
+                            };
+                            let frag = adapter.extract_fragment(req.repo_root, ws, path, &bytes)?;
+                            Ok(Some(frag))
+                        })
+                        .collect();
+
+                    let updated: Vec<FileFragment> = extracted?.into_iter().flatten().collect();
+                    graph.apply_delta(updated, &deleted_paths);
+                    return Ok((graph, true, delta_count, snapshot.coverage_index));
+                }
             }
             CacheLoadOutcome::Invalidated { reason } => {
                 cache_warnings.push(FallbackReason::CacheCorrupted { detail: reason });
             }
-            CacheLoadOutcome::Loaded(_) | CacheLoadOutcome::Missing => {}
+            CacheLoadOutcome::Missing => {}
         }
     }
 
@@ -479,7 +586,132 @@ fn load_or_build_graph(
         fragments.insert(frag.path.clone(), frag);
     }
 
-    Ok((DependencyGraph::from_fragments(fragments), false, None))
+    Ok((
+        DependencyGraph::from_fragments(fragments),
+        false,
+        0,
+        preserved_coverage,
+    ))
+}
+
+fn is_workspace_manifest(path: &RepoRelPath) -> bool {
+    let name = path.file_name().unwrap_or("");
+    matches!(
+        name,
+        "Cargo.toml"
+            | "package.json"
+            | "tsconfig.json"
+            | "pyproject.toml"
+            | "setup.py"
+            | "setup.cfg"
+            | "go.mod"
+            | "pytest.ini"
+            | "cutline.toml"
+    ) || name.starts_with("tsconfig.")
+        || name.starts_with("vitest.config.")
+        || name.starts_with("jest.config.")
+}
+
+/// Finds the narrowest non-generic, non-root adapted workspace enclosing `path`.
+fn find_enclosing_subdir_workspace<'a>(
+    workspaces: &'a [AdapterMatch],
+    path: &RepoRelPath,
+) -> Option<&'a AdapterMatch> {
+    let mut best: Option<(&'a AdapterMatch, usize)> = None;
+    for ws in workspaces {
+        if ws.adapter_id == "generic" || ws.workspace_root.is_root_marker() {
+            continue;
+        }
+        let ws_root = ws.workspace_root.as_str();
+        let inside = path.as_str() == ws_root || path.as_str().starts_with(&format!("{ws_root}/"));
+        if !inside {
+            continue;
+        }
+        let len = ws_root.len();
+        if best.is_none_or(|(_, best_len)| len > best_len) {
+            best = Some((ws, len));
+        }
+    }
+    best.map(|(ws, _)| ws)
+}
+
+/// Returns true only when `path` clearly lives inside an independent foreign-ecosystem subproject
+/// (e.g. `mobile/pubspec.yaml` for Flutter/Dart) that is neither native/FFI/schema nor overlapping
+/// with any adapted workspace. Native C/C++/Lua/IDL/build files ALWAYS return false (fail closed).
+fn is_isolated_foreign_subproject(
+    repo_root: &Path,
+    path: &RepoRelPath,
+    workspaces: &[AdapterMatch],
+) -> bool {
+    let ext = path.extension().unwrap_or("");
+    let file_name = path.file_name().unwrap_or("");
+
+    // Never isolate native/FFI/embedded/schema/infrastructure files.
+    if matches!(
+        ext,
+        "c" | "cc"
+            | "cpp"
+            | "cxx"
+            | "h"
+            | "hpp"
+            | "proto"
+            | "sql"
+            | "graphql"
+            | "gql"
+            | "fbs"
+            | "thrift"
+            | "lua"
+    ) || matches!(
+        file_name,
+        "Dockerfile"
+            | "docker-compose.yml"
+            | "docker-compose.yaml"
+            | "Makefile"
+            | "CMakeLists.txt"
+            | "justfile"
+    ) {
+        return false;
+    }
+
+    const FOREIGN_MANIFESTS: &[&str] = &[
+        "pubspec.yaml",
+        "Gemfile",
+        "composer.json",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "Package.swift",
+    ];
+
+    // Walk up ancestor directories strictly below repo_root looking for a foreign manifest.
+    let mut cursor = path.parent_dir();
+    while let Some(dir) = cursor {
+        if dir.is_root_marker() {
+            break;
+        }
+        let dir_abs = repo_root.join(dir.to_path_buf());
+        let has_foreign = FOREIGN_MANIFESTS
+            .iter()
+            .any(|manifest| dir_abs.join(manifest).is_file());
+        if has_foreign {
+            // Confirm no adapted non-root workspace overlaps with this foreign subproject dir.
+            let dir_str = dir.as_str();
+            let dir_prefix = format!("{dir_str}/");
+            let overlaps_adapted = workspaces.iter().any(|ws| {
+                if ws.adapter_id == "generic" || ws.workspace_root.is_root_marker() {
+                    return false;
+                }
+                let ws_str = ws.workspace_root.as_str();
+                ws_str == dir_str
+                    || ws_str.starts_with(&dir_prefix)
+                    || dir_str.starts_with(&format!("{ws_str}/"))
+            });
+            return !overlaps_adapted;
+        }
+        cursor = dir.parent_dir();
+    }
+
+    false
 }
 
 fn select_adapter_for_path<'a>(
@@ -555,7 +787,12 @@ fn build_commands_for_plan(
         if !run_all && ws_selected.is_empty() {
             continue;
         }
-        let specs = adapter.build_run_command(ws, &ws_selected, &ws_all, run_all, req.config)?;
+        let opts = if run_all {
+            CommandBuildOptions::full_suite()
+        } else {
+            CommandBuildOptions::subset()
+        };
+        let specs = adapter.build_run_command(ws, &ws_selected, &ws_all, &opts, req.config)?;
         commands.extend(specs);
     }
     Ok(commands)
@@ -582,6 +819,9 @@ fn build_shallow_fallback(
         skipped_tests: 0,
         reduction_pct: 0.0,
         analysis_ms: started.elapsed().as_millis() as u64,
+        cache_hit: false,
+        cache_delta_files: 0,
+        coverage_hits: 0,
         traces: Vec::new(),
         commands,
     })
