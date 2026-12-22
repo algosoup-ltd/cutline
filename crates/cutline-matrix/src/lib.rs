@@ -15,12 +15,11 @@ use cutline_core::matrix_report::{
     PrMatrixRecord, RecordedCommand,
 };
 use cutline_core::selection_plan::{SelectionMode, SelectionPlan};
-use cutline_core::snapshot_store::{CacheLoadOutcome, SnapshotStore};
 use cutline_shard::{
     ShardPackOptions, ShardSizing, TimingLoadOutcome, TimingStore, pack_shards_with_options,
 };
 use cutline_tia::git_diff_reader::GitDiffReader;
-use cutline_tia::{AnalyseRequest, TiaError, analyse_impact};
+use cutline_tia::{AnalyseRequest, TiaError, analyse_impact_with_inventory};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -197,17 +196,23 @@ pub fn run_matrix(req: &MatrixRequest<'_>) -> Result<MatrixReport, MatrixError> 
         .map(|r| r.combo.clone())
         .collect();
 
-    // Pick the fastest non-disqualified combination by mean wall-clock (total developer wait
-    // across all PRs, including fallbacks), breaking ties by mean compute-minutes billed.
-    let safe_winner = summary_rows
+    // Withhold safety certification if baseline itself errored (missing runner / broken checkout).
+    let baseline_errored = summary_rows
         .iter()
-        .filter(|r| !r.disqualified)
-        .min_by(|a, b| {
-            a.mean_wall_clock_ms
-                .cmp(&b.mean_wall_clock_ms)
-                .then_with(|| a.mean_compute_ms.cmp(&b.mean_compute_ms))
-        })
-        .map(|r| r.combo.clone());
+        .any(|r| r.combo == "baseline" && r.error_count > 0);
+    let safe_winner = if baseline_errored {
+        None
+    } else {
+        summary_rows
+            .iter()
+            .filter(|r| !r.disqualified)
+            .min_by(|a, b| {
+                a.mean_wall_clock_ms
+                    .cmp(&b.mean_wall_clock_ms)
+                    .then_with(|| a.mean_compute_ms.cmp(&b.mean_compute_ms))
+            })
+            .map(|r| r.combo.clone())
+    };
 
     Ok(MatrixReport {
         schema_version: MATRIX_REPORT_SCHEMA_VERSION,
@@ -235,7 +240,7 @@ fn evaluate_pr_replay(
     combos: &[ModuleCombo],
     timing_store: &TimingStore,
 ) -> Result<PrMatrixRecord, MatrixError> {
-    let tia_plan = analyse_impact(&AnalyseRequest {
+    let (tia_plan, all_tests) = analyse_impact_with_inventory(&AnalyseRequest {
         repo_root: req.repo_root,
         base_rev: &pr.base_rev,
         head_rev: &pr.head_rev,
@@ -251,17 +256,6 @@ fn evaluate_pr_replay(
         .as_ref()
         .and_then(|p| fs::metadata(p).ok())
         .map(|m| m.len());
-
-    // Recover deduplicated discovered test list from the updated snapshot (matching `DependencyGraph::all_tests`).
-    let all_tests: Vec<TestUnit> = req
-        .cache_path
-        .as_ref()
-        .and_then(|p| match SnapshotStore::load(p) {
-            CacheLoadOutcome::Loaded(snap) => Some(dedup_snapshot_tests(&snap)),
-            _ => None,
-        })
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| tia_plan.selected_tests.clone());
 
     let total_tests = tia_plan.total_discovered_tests.max(all_tests.len());
     let coedited_recall = compute_coedited_test_recall(&tia_plan);
@@ -308,11 +302,12 @@ fn evaluate_pr_replay(
             None
         };
 
-        // Project realistic Amdahl wall-clock & compute time for replay mode.
+        // Project realistic Amdahl wall-clock & compute time with one consistent fixed-cost model
+        // across baseline, tia, shard, and tia+shard.
         let (wall_clock_ms, compute_ms, chosen_shards, split_boulders, skew) =
             if let Some(ref sp) = shard_plan {
-                let wall = if let Some(gha_s) = req.baseline_wall_seconds {
-                    project_amdahl_wall_ms(
+                let (wall, comp) = if let Some(gha_s) = req.baseline_wall_seconds {
+                    project_amdahl_wall_and_compute_ms(
                         gha_s,
                         reduction_pct,
                         sp.chosen_shards,
@@ -320,18 +315,11 @@ fn evaluate_pr_replay(
                         req.shard_options.boot_overhead_ms,
                     )
                 } else {
-                    sp.metrics.predicted_wall_clock_ms
-                };
-                let comp = if let Some(gha_s) = req.baseline_wall_seconds {
-                    let test_frac = 1.0 - (reduction_pct / 100.0);
-                    let scaled_test_ms =
-                        (gha_s * 1000.0 * DEFAULT_AMDAHL_TEST_SHARE * test_frac).round() as u64;
-                    let fixed_ms = (req.shard_options.boot_overhead_ms)
-                        .saturating_mul(sp.chosen_shards as u64);
-                    fixed_ms.saturating_add(scaled_test_ms)
-                } else {
-                    sp.metrics.total_estimated_ms.saturating_add(
-                        req.shard_options.boot_overhead_ms * sp.chosen_shards as u64,
+                    (
+                        sp.metrics.predicted_wall_clock_ms,
+                        sp.metrics.total_estimated_ms.saturating_add(
+                            req.shard_options.boot_overhead_ms * sp.chosen_shards as u64,
+                        ),
                     )
                 };
                 (
@@ -342,8 +330,8 @@ fn evaluate_pr_replay(
                     sp.metrics.skew_ratio,
                 )
             } else {
-                let wall = if let Some(gha_s) = req.baseline_wall_seconds {
-                    project_amdahl_wall_ms(
+                let (wall, comp) = if let Some(gha_s) = req.baseline_wall_seconds {
+                    project_amdahl_wall_and_compute_ms(
                         gha_s,
                         reduction_pct,
                         1,
@@ -357,26 +345,21 @@ fn evaluate_pr_replay(
                         ShardSizing::Fixed(1),
                         req.shard_options,
                     );
-                    single.metrics.predicted_wall_clock_ms
+                    (
+                        single.metrics.predicted_wall_clock_ms,
+                        single.metrics.predicted_wall_clock_ms,
+                    )
                 } else {
-                    baseline_wall_ms
+                    (baseline_wall_ms, baseline_wall_ms)
                 };
-                (wall, wall, 1, Vec::new(), 1.0)
+                (wall, comp, 1, Vec::new(), 1.0)
             };
 
-        let recorded_cmds: Vec<RecordedCommand> = if use_tia {
+        let planned_cmds: Vec<String> = if use_tia {
             tia_plan
                 .commands
                 .iter()
-                .map(|c| RecordedCommand {
-                    adapter_id: c.adapter_id.clone(),
-                    package_id: c.package_id.as_str().to_owned(),
-                    working_dir: c.working_dir.as_str().to_owned(),
-                    program: c.program.clone(),
-                    args: c.args.clone(),
-                    exit_code: 0,
-                    duration_ms: 0,
-                })
+                .map(|c| format!("{} {}", c.program, c.args.join(" ")))
                 .collect()
         } else {
             Vec::new()
@@ -416,7 +399,8 @@ fn evaluate_pr_replay(
                 } else {
                     Some(100.0)
                 },
-                commands_executed: recorded_cmds,
+                commands_executed: Vec::new(),
+                planned_commands: planned_cmds,
                 error: None,
             },
         );
@@ -444,7 +428,7 @@ fn evaluate_pr_exec(
     let wt_guard = WorktreeGuard::create(req.repo_root, &resolved_head)?;
     let wt_root = wt_guard.path();
 
-    let tia_plan = analyse_impact(&AnalyseRequest {
+    let (tia_plan, all_tests) = analyse_impact_with_inventory(&AnalyseRequest {
         repo_root: wt_root,
         base_rev: &pr.base_rev,
         head_rev: &resolved_head,
@@ -462,15 +446,6 @@ fn evaluate_pr_exec(
         .map(|m| m.len());
 
     let workspaces = detect_workspaces(wt_root, req.adapters, req.package_filter)?;
-    let all_tests: Vec<TestUnit> = req
-        .cache_path
-        .as_ref()
-        .and_then(|p| match SnapshotStore::load(p) {
-            CacheLoadOutcome::Loaded(snap) => Some(dedup_snapshot_tests(&snap)),
-            _ => None,
-        })
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| tia_plan.selected_tests.clone());
     let total_tests = tia_plan.total_discovered_tests.max(all_tests.len());
 
     // Always run `baseline` first so we know ground-truth pass/fail status for recall checking.
@@ -482,8 +457,9 @@ fn evaluate_pr_exec(
         &CommandBuildOptions::full_suite(),
         req.config,
     )?;
-    let (base_cmds, base_failed, base_wall_ms, base_err) =
+    let (base_cmds, base_test_failed, base_wall_ms, base_err) =
         run_specs_recorded(req.repo_root, wt_root, &baseline_specs);
+    let base_failed = base_test_failed && base_err.is_none();
 
     let mut cells: BTreeMap<String, MatrixCellResult> = BTreeMap::new();
     for combo in combos {
@@ -514,6 +490,7 @@ fn evaluate_pr_exec(
                     combo_failed: base_failed,
                     recall_pct: Some(100.0),
                     commands_executed: base_cmds.clone(),
+                    planned_commands: Vec::new(),
                     error: base_err.clone(),
                 },
             );
@@ -529,14 +506,61 @@ fn evaluate_pr_exec(
             SelectionPlan::compute_reduction(selected_tests.len(), total_tests);
 
         if use_shard {
+            if use_tia
+                && tia_plan.mode == SelectionMode::FullFallback
+                && tia_plan.selected_tests.is_empty()
+                && !tia_plan.commands.is_empty()
+            {
+                let (cmds, failed, dur, err) =
+                    run_specs_recorded(req.repo_root, wt_root, &tia_plan.commands);
+                let combo_failed = failed && err.is_none();
+                let recall_pct = if base_err.is_some() {
+                    None
+                } else if base_failed {
+                    Some(if combo_failed { 100.0 } else { 0.0 })
+                } else {
+                    Some(100.0)
+                };
+                cells.insert(
+                    combo.name.clone(),
+                    MatrixCellResult {
+                        combo: combo.name.clone(),
+                        selected_tests: 0,
+                        total_tests,
+                        reduction_pct: 0.0,
+                        selection_mode: Some(tia_plan.mode),
+                        fallback_reasons: tia_plan.fallback_reasons.clone(),
+                        analysis_ms: tia_plan.analysis_ms,
+                        cache_hit: tia_plan.cache_hit,
+                        cache_delta_files: tia_plan.cache_delta_files,
+                        cache_bytes,
+                        coverage_hits: tia_plan.coverage_hits,
+                        chosen_shards: 1,
+                        split_boulder_files: Vec::new(),
+                        predicted_skew_ratio: 1.0,
+                        wall_clock_ms: dur.saturating_add(tia_plan.analysis_ms),
+                        compute_ms: dur,
+                        baseline_failed: base_failed,
+                        combo_failed,
+                        recall_pct,
+                        commands_executed: cmds,
+                        planned_commands: Vec::new(),
+                        error: err,
+                    },
+                );
+                continue;
+            }
+
             let shard_plan = pack_shards_with_options(
                 selected_tests,
                 timing_store,
                 req.shard_sizing,
                 req.shard_options,
             );
-            let build_opts =
-                CommandBuildOptions::with_no_coalesce(shard_plan.split_boulder_files.clone());
+            let build_opts = CommandBuildOptions::for_shard(
+                shard_plan.split_boulder_files.clone(),
+                shard_plan.chosen_shards > 1,
+            );
             let mut all_recorded = Vec::new();
             let mut shard_durations = Vec::new();
             let mut any_failed = false;
@@ -558,7 +582,7 @@ fn evaluate_pr_exec(
                 let (cmds, failed, dur, err) = run_specs_recorded(req.repo_root, wt_root, &specs);
                 all_recorded.extend(cmds);
                 shard_durations.push(dur);
-                if failed {
+                if failed && err.is_none() {
                     any_failed = true;
                 }
                 if first_err.is_none() {
@@ -568,9 +592,10 @@ fn evaluate_pr_exec(
 
             let max_shard_ms = shard_durations.iter().copied().max().unwrap_or(0);
             let sum_shard_ms: u64 = shard_durations.iter().copied().sum();
-            // Compute actual live skew across shards when > 1 shard executed.
             let live_skew = compute_live_skew(&shard_durations);
-            let recall_pct = if base_failed {
+            let recall_pct = if base_err.is_some() {
+                None
+            } else if base_failed {
                 Some(if any_failed { 100.0 } else { 0.0 })
             } else {
                 Some(100.0)
@@ -611,6 +636,7 @@ fn evaluate_pr_exec(
                     combo_failed: any_failed,
                     recall_pct,
                     commands_executed: all_recorded,
+                    planned_commands: Vec::new(),
                     error: first_err,
                 },
             );
@@ -618,8 +644,11 @@ fn evaluate_pr_exec(
             // `tia` alone
             let (cmds, failed, dur, err) =
                 run_specs_recorded(req.repo_root, wt_root, &tia_plan.commands);
-            let recall_pct = if base_failed {
-                Some(if failed { 100.0 } else { 0.0 })
+            let combo_failed = failed && err.is_none();
+            let recall_pct = if base_err.is_some() {
+                None
+            } else if base_failed {
+                Some(if combo_failed { 100.0 } else { 0.0 })
             } else {
                 Some(100.0)
             };
@@ -643,9 +672,10 @@ fn evaluate_pr_exec(
                     wall_clock_ms: dur.saturating_add(tia_plan.analysis_ms),
                     compute_ms: dur,
                     baseline_failed: base_failed,
-                    combo_failed: failed,
+                    combo_failed,
                     recall_pct,
                     commands_executed: cmds,
+                    planned_commands: Vec::new(),
                     error: err,
                 },
             );
@@ -765,7 +795,8 @@ fn aggregate_summaries(
             None
         };
 
-        // Strict safety disqualification invariant: <100% live failure recall or execution errors.
+        // Strict safety disqualification invariant: <100% live failure recall, <100% replay
+        // co-edited test recall, or any runner/adapter error immediately disqualifies a combo.
         let mut disqualified = false;
         let mut disqualification_reason = None;
         if combo.name != "baseline" {
@@ -776,6 +807,12 @@ fn aggregate_summaries(
                 disqualification_reason = Some(format!(
                     "missed failing PR(s): {failing_caught}/{failing_total} caught ({recall:.1}%)"
                 ));
+            } else if let Some(coed) = coedited_recall_pct
+                && coed < 100.0
+            {
+                disqualified = true;
+                disqualification_reason =
+                    Some(format!("co-edited test recall {coed:.1}% < 100.0%"));
             } else if error_count > 0 {
                 disqualified = true;
                 disqualification_reason = Some(format!("{error_count} runner/adapter error(s)"));
@@ -847,19 +884,22 @@ fn is_likely_test_path(path: &str) -> bool {
         || path.contains("/tests/")
 }
 
-fn project_amdahl_wall_ms(
+fn project_amdahl_wall_and_compute_ms(
     baseline_wall_seconds: f64,
     reduction_pct: f64,
     shards: usize,
     skew_ratio: f64,
     boot_overhead_ms: u64,
-) -> u64 {
+) -> (u64, u64) {
     let total_ms = baseline_wall_seconds * 1000.0;
     let fixed_ms = (total_ms * (1.0 - DEFAULT_AMDAHL_TEST_SHARE)).max(boot_overhead_ms as f64);
     let test_ms = (total_ms - fixed_ms).max(0.0);
     let kept_frac = (1.0 - (reduction_pct / 100.0)).clamp(0.0, 1.0);
-    let scaled_test_ms = (test_ms * kept_frac / shards.max(1) as f64) * skew_ratio.max(1.0);
-    (fixed_ms + scaled_test_ms).round() as u64
+    let total_kept_test_ms = test_ms * kept_frac;
+    let per_shard_test_ms = (total_kept_test_ms / shards.max(1) as f64) * skew_ratio.max(1.0);
+    let wall_ms = (fixed_ms + per_shard_test_ms).round() as u64;
+    let compute_ms = (fixed_ms * shards.max(1) as f64 + total_kept_test_ms).round() as u64;
+    (wall_ms, compute_ms)
 }
 
 fn detect_workspaces(
@@ -921,16 +961,6 @@ fn build_workspace_specs(
         specs.extend(built);
     }
     Ok(specs)
-}
-
-fn dedup_snapshot_tests(snap: &cutline_core::snapshot_store::GraphSnapshot) -> Vec<TestUnit> {
-    let mut by_id: BTreeMap<cutline_core::identifiers::TestId, TestUnit> = BTreeMap::new();
-    for frag in snap.fragments.values() {
-        for t in &frag.tests {
-            by_id.entry(t.id.clone()).or_insert_with(|| t.clone());
-        }
-    }
-    by_id.into_values().collect()
 }
 
 fn run_specs_recorded(
@@ -1131,6 +1161,7 @@ mod tests {
                 combo_failed: true,
                 recall_pct: Some(100.0),
                 commands_executed: Vec::new(),
+                planned_commands: Vec::new(),
                 error: None,
             },
         );
@@ -1158,6 +1189,7 @@ mod tests {
                 combo_failed: false,
                 recall_pct: Some(0.0),
                 commands_executed: Vec::new(),
+                planned_commands: Vec::new(),
                 error: None,
             },
         );

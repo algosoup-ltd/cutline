@@ -82,8 +82,10 @@ impl GitDiffReader {
         parse_name_status_nul(&raw)
     }
 
-    /// Extracts exact 1-based modified line ranges per file between `base` and `head`
-    /// using zero-context unified diff headers (`git diff -U0 --no-color`).
+    /// Extracts exact 1-based base-side (`-old`) modified line ranges per file between `base`
+    /// and `head` using zero-context unified diff headers (`git diff -U0 --no-color`).
+    /// Using base-side coordinates aligns directly with coverage collected at `base` even when
+    /// earlier lines were inserted or deleted in `head`.
     pub fn diff_changed_lines(
         repo_root: &Path,
         base: &str,
@@ -97,7 +99,7 @@ impl GitDiffReader {
                 "-U0",
                 "--no-color",
                 "--no-ext-diff",
-                "--diff-filter=AMR",
+                "--diff-filter=MR",
                 &range,
             ],
         )?;
@@ -249,7 +251,7 @@ fn parse_unified_diff_hunks(diff_text: &str) -> BTreeMap<RepoRelPath, Vec<LineRa
         if let Some(after_at) = line.strip_prefix("@@ ")
             && let Some(header) = after_at.split(" @@").next()
             && let Some(file) = current_file.as_ref()
-            && let Some(range) = parse_hunk_new_range(header)
+            && let Some(range) = parse_hunk_old_range(header)
         {
             out.entry(file.clone()).or_default().push(range);
         }
@@ -258,10 +260,12 @@ fn parse_unified_diff_hunks(diff_text: &str) -> BTreeMap<RepoRelPath, Vec<LineRa
     out
 }
 
-fn parse_hunk_new_range(header: &str) -> Option<LineRange> {
+fn parse_hunk_old_range(header: &str) -> Option<LineRange> {
     // Header shape: `-old_start[,old_count] +new_start[,new_count]`
-    let plus_part = header.split_whitespace().find(|tok| tok.starts_with('+'))?;
-    let spec = plus_part.trim_start_matches('+');
+    // Parse the `-old` side so line coordinates match coverage captured on the base commit
+    // even when unrelated lines were inserted earlier in the file.
+    let minus_part = header.split_whitespace().find(|tok| tok.starts_with('-'))?;
+    let spec = minus_part.trim_start_matches('-');
     let (start_s, count_s) = match spec.split_once(',') {
         Some((s, c)) => (s, Some(c)),
         None => (spec, None),
@@ -272,7 +276,8 @@ fn parse_hunk_new_range(header: &str) -> Option<LineRange> {
         None => 1,
     };
     if count == 0 {
-        // Pure deletion at `start`: widen to ±1 adjacent line so covered surrounding blocks match.
+        // Pure insertion after base line `start`: widen to `[start, start+1]` so surrounding
+        // covered blocks match without missing dynamically executed code.
         let lo = start.max(1);
         let hi = start.saturating_add(1).max(1);
         Some(LineRange::new(lo, hi))
@@ -302,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_unified_diff_line_hunks_including_deletions() {
+    fn parses_unified_diff_line_hunks_using_base_coordinates() {
         let diff = "\
 diff --git a/src/routes.py b/src/routes.py
 --- a/src/routes.py
@@ -316,7 +321,8 @@ diff --git a/src/routes.py b/src/routes.py
         let hunks = parse_unified_diff_hunks(diff);
         let ranges = &hunks[&RepoRelPath::parse("src/routes.py").unwrap()];
         assert_eq!(ranges.len(), 2);
-        assert_eq!(ranges[0], LineRange::new(11, 13));
-        assert_eq!(ranges[1], LineRange::new(43, 44));
+        // Insertion after base line 10 widens to 10..=11; deletion of base lines 40..=41 stays 40..=41!
+        assert_eq!(ranges[0], LineRange::new(10, 11));
+        assert_eq!(ranges[1], LineRange::new(40, 41));
     }
 }

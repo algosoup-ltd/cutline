@@ -55,6 +55,14 @@ pub struct AnalyseRequest<'a> {
 /// changes, parse errors, unadapted FFI/root languages) fails closed to package or full-suite
 /// fallback with explicit `fallback_reasons`.
 pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaError> {
+    analyse_impact_with_inventory(req).map(|(plan, _)| plan)
+}
+
+/// Runs TIA and returns both the `SelectionPlan` and the exact deduplicated full test inventory
+/// discovered for `head_rev` (so callers like `cutline matrix` never re-read a mutable cache).
+pub fn analyse_impact_with_inventory(
+    req: &AnalyseRequest<'_>,
+) -> Result<(SelectionPlan, Vec<TestUnit>), TiaError> {
     let started = Instant::now();
     let guard = FailClosedGuard::from_config(req.config);
 
@@ -76,24 +84,30 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
     let resolved_base = match GitDiffReader::resolve_commit(req.repo_root, req.base_rev) {
         Ok(sha) => sha,
         Err(GitError::MissingRevision { rev, detail }) => {
-            return build_shallow_fallback(
-                req,
-                &workspaces,
-                started,
-                format!("cannot resolve base revision '{rev}': {detail}"),
-            );
+            return Ok((
+                build_shallow_fallback(
+                    req,
+                    &workspaces,
+                    started,
+                    format!("cannot resolve base revision '{rev}': {detail}"),
+                )?,
+                Vec::new(),
+            ));
         }
         Err(err) => return Err(TiaError::Git(err)),
     };
     let resolved_head = match GitDiffReader::resolve_commit(req.repo_root, req.head_rev) {
         Ok(sha) => sha,
         Err(GitError::MissingRevision { rev, detail }) => {
-            return build_shallow_fallback(
-                req,
-                &workspaces,
-                started,
-                format!("cannot resolve head revision '{rev}': {detail}"),
-            );
+            return Ok((
+                build_shallow_fallback(
+                    req,
+                    &workspaces,
+                    started,
+                    format!("cannot resolve head revision '{rev}': {detail}"),
+                )?,
+                Vec::new(),
+            ));
         }
         Err(err) => return Err(TiaError::Git(err)),
     };
@@ -101,12 +115,15 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
     {
         Ok(mb) => mb,
         Err(GitError::MissingRevision { detail, .. }) => {
-            return build_shallow_fallback(
-                req,
-                &workspaces,
-                started,
-                format!("missing merge-base (likely shallow clone): {detail}"),
-            );
+            return Ok((
+                build_shallow_fallback(
+                    req,
+                    &workspaces,
+                    started,
+                    format!("missing merge-base (likely shallow clone): {detail}"),
+                )?,
+                Vec::new(),
+            ));
         }
         Err(err) => return Err(TiaError::Git(err)),
     };
@@ -180,27 +197,38 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
         )?;
         let (skipped, reduction_pct) =
             SelectionPlan::compute_reduction(all_tests.len(), total_discovered_tests);
-        return Ok(SelectionPlan {
-            schema_version: SELECTION_PLAN_SCHEMA_VERSION,
-            base_rev: resolved_base,
-            head_rev: resolved_head,
-            mode: SelectionMode::FullFallback,
-            fallback_reasons: global_reasons,
-            fallback_packages: Vec::new(),
-            changed_files,
-            changed_symbols: Vec::new(),
-            selected_tests: all_tests,
-            total_discovered_tests,
-            skipped_tests: skipped,
-            reduction_pct,
-            analysis_ms: started.elapsed().as_millis() as u64,
-            cache_hit: cache_was_hit,
-            cache_delta_files,
-            coverage_hits: 0,
-            traces: Vec::new(),
-            commands,
-        });
+        return Ok((
+            SelectionPlan {
+                schema_version: SELECTION_PLAN_SCHEMA_VERSION,
+                base_rev: resolved_base,
+                head_rev: resolved_head,
+                mode: SelectionMode::FullFallback,
+                fallback_reasons: global_reasons,
+                fallback_packages: Vec::new(),
+                changed_files,
+                changed_symbols: Vec::new(),
+                selected_tests: all_tests.clone(),
+                total_discovered_tests,
+                skipped_tests: skipped,
+                reduction_pct,
+                analysis_ms: started.elapsed().as_millis() as u64,
+                cache_hit: cache_was_hit,
+                cache_delta_files,
+                coverage_hits: 0,
+                traces: Vec::new(),
+                commands,
+            },
+            all_tests,
+        ));
     }
+
+    // Only intersect exact line hunks against Gen 2 coverage when the coverage report was
+    // collected at `merge_base`; otherwise fail closed to file-level coverage so shifted lines
+    // can never silently miss a covered test.
+    let coverage_aligned_to_base = coverage_index
+        .as_ref()
+        .and_then(|c| c.coverage_rev.as_deref())
+        .is_some_and(|rev| rev == merge_base);
 
     // 5. Diff each changed file's base vs head AST fragments & collect seeds/triggers.
     let mut seeds: Vec<ImpactSeed> = Vec::new();
@@ -281,8 +309,10 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
         }
 
         let file_lines = match entry.kind {
-            ChangeKind::Modified => changed_lines_by_file.get(&entry.path).cloned(),
-            ChangeKind::Added | ChangeKind::Deleted | ChangeKind::Renamed { .. } => None,
+            ChangeKind::Modified if coverage_aligned_to_base => {
+                changed_lines_by_file.get(&entry.path).cloned()
+            }
+            _ => None,
         };
 
         match diff_fragments(base_frag.as_ref(), head_frag.as_ref()) {
@@ -353,26 +383,29 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
             true,
         )?;
         let (skipped, reduction_pct) = SelectionPlan::compute_reduction(total, total);
-        return Ok(SelectionPlan {
-            schema_version: SELECTION_PLAN_SCHEMA_VERSION,
-            base_rev: resolved_base,
-            head_rev: resolved_head,
-            mode: SelectionMode::FullFallback,
-            fallback_reasons: global_reasons,
-            fallback_packages: Vec::new(),
-            changed_files,
-            changed_symbols,
-            selected_tests: all_tests,
-            total_discovered_tests: total,
-            skipped_tests: skipped,
-            reduction_pct,
-            analysis_ms: started.elapsed().as_millis() as u64,
-            cache_hit: cache_was_hit,
-            cache_delta_files,
-            coverage_hits: 0,
-            traces: Vec::new(),
-            commands,
-        });
+        return Ok((
+            SelectionPlan {
+                schema_version: SELECTION_PLAN_SCHEMA_VERSION,
+                base_rev: resolved_base,
+                head_rev: resolved_head,
+                mode: SelectionMode::FullFallback,
+                fallback_reasons: global_reasons,
+                fallback_packages: Vec::new(),
+                changed_files,
+                changed_symbols,
+                selected_tests: all_tests.clone(),
+                total_discovered_tests: total,
+                skipped_tests: skipped,
+                reduction_pct,
+                analysis_ms: started.elapsed().as_millis() as u64,
+                cache_hit: cache_was_hit,
+                cache_delta_files,
+                coverage_hits: 0,
+                traces: Vec::new(),
+                commands,
+            },
+            all_tests,
+        ));
     }
 
     for extra_path in boundary.extra_tainted_files {
@@ -451,26 +484,29 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
     let (skipped_tests, reduction_pct) =
         SelectionPlan::compute_reduction(selected_tests.len(), total_discovered_tests);
 
-    Ok(SelectionPlan {
-        schema_version: SELECTION_PLAN_SCHEMA_VERSION,
-        base_rev: resolved_base,
-        head_rev: resolved_head,
-        mode,
-        fallback_reasons,
-        fallback_packages: fallback_packages.into_iter().collect(),
-        changed_files,
-        changed_symbols,
-        selected_tests,
-        total_discovered_tests,
-        skipped_tests,
-        reduction_pct,
-        analysis_ms: started.elapsed().as_millis() as u64,
-        cache_hit: cache_was_hit,
-        cache_delta_files,
-        coverage_hits: blast.coverage_hits,
-        traces,
-        commands,
-    })
+    Ok((
+        SelectionPlan {
+            schema_version: SELECTION_PLAN_SCHEMA_VERSION,
+            base_rev: resolved_base,
+            head_rev: resolved_head,
+            mode,
+            fallback_reasons,
+            fallback_packages: fallback_packages.into_iter().collect(),
+            changed_files,
+            changed_symbols,
+            selected_tests,
+            total_discovered_tests,
+            skipped_tests,
+            reduction_pct,
+            analysis_ms: started.elapsed().as_millis() as u64,
+            cache_hit: cache_was_hit,
+            cache_delta_files,
+            coverage_hits: blast.coverage_hits,
+            traces,
+            commands,
+        },
+        all_tests,
+    ))
 }
 
 fn load_or_build_graph(
@@ -491,13 +527,15 @@ fn load_or_build_graph(
                 }
 
                 // Ancestor-aware incremental delta sync: patch the cached graph from any known
-                // commit `snapshot.git_rev..resolved_head` unless workspace manifests changed or
-                // the delta exceeds `cache_max_delta_files`.
+                // commit `snapshot.git_rev..resolved_head` ONLY when all changes are in-place
+                // modifications (no added/deleted/renamed files that could leave stale import
+                // edges in unchanged sibling files) and no workspace manifests changed.
                 if snapshot.workspaces == workspaces
                     && GitDiffReader::resolve_commit(req.repo_root, &snapshot.git_rev).is_ok()
                     && let Ok(delta) =
                         GitDiffReader::diff_files(req.repo_root, &snapshot.git_rev, resolved_head)
                     && delta.len() <= req.config.cache_max_delta_files
+                    && delta.iter().all(|c| matches!(c.kind, ChangeKind::Modified))
                     && !delta.iter().any(|c| is_workspace_manifest(&c.path))
                 {
                     let delta_count = delta.len();
@@ -643,6 +681,14 @@ fn find_workspaces_for_nested_lockfile(
             || cargo_root == dir_str
             || dir_str.starts_with(&format!("{ws_root}/"))
         {
+            // If any crate in this nested workspace crosses a language boundary (PyO3/N-API/WASM)
+            // or is a proc-macro, fail closed globally so downstream language suites never miss
+            // dependency-driven regressions.
+            if ws.metadata.contains_key("ffi_boundary")
+                || ws.metadata.get("proc_macro").is_some_and(|v| v == "true")
+            {
+                return Vec::new();
+            }
             matched.push(ws.package_id.clone());
         }
     }

@@ -254,21 +254,38 @@ impl TimingStore {
         bytes.extend_from_slice(&TIMING_STORE_SCHEMA_VERSION.to_le_bytes());
         bytes.extend_from_slice(&compressed);
 
-        let tmp = path.with_extension("bin.zst.tmp");
+        let parent_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let unique_name = format!(
+            ".{}.{}.{}.tmp",
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("timings"),
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let tmp = parent_dir.join(unique_name);
         let mut f = fs::File::create(&tmp).map_err(|source| TimingStoreError::WriteFailed {
             path: tmp.display().to_string(),
             source,
         })?;
-        f.write_all(&bytes)
-            .and_then(|()| f.sync_all())
-            .map_err(|source| TimingStoreError::WriteFailed {
+        if let Err(source) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(TimingStoreError::WriteFailed {
                 path: tmp.display().to_string(),
                 source,
-            })?;
-        fs::rename(&tmp, path).map_err(|source| TimingStoreError::WriteFailed {
-            path: path.display().to_string(),
-            source,
-        })?;
+            });
+        }
+        drop(f);
+        if let Err(source) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(TimingStoreError::WriteFailed {
+                path: path.display().to_string(),
+                source,
+            });
+        }
         Ok(bytes.len())
     }
 
@@ -290,7 +307,7 @@ impl TimingStore {
             };
         }
         let ver = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-        if ver != TIMING_STORE_SCHEMA_VERSION {
+        if ver != TIMING_STORE_SCHEMA_VERSION && ver != 1 {
             return TimingLoadOutcome::Invalidated {
                 reason: format!("timing store version {ver} != {TIMING_STORE_SCHEMA_VERSION}"),
             };
@@ -303,6 +320,27 @@ impl TimingStore {
                 };
             }
         };
+        if ver == 1 {
+            #[derive(Deserialize)]
+            struct TimingStoreV1 {
+                schema_version: u32,
+                entries: BTreeMap<String, TimingEntry>,
+            }
+            return match postcard::from_bytes::<TimingStoreV1>(&decompressed) {
+                Ok(v1) if v1.schema_version == 1 => TimingLoadOutcome::Loaded(TimingStore {
+                    schema_version: TIMING_STORE_SCHEMA_VERSION,
+                    entries: v1.entries,
+                    file_medians: BTreeMap::new(),
+                    dir_medians: BTreeMap::new(),
+                }),
+                Ok(_) => TimingLoadOutcome::Invalidated {
+                    reason: "inner v1 timing store schema mismatch".to_owned(),
+                },
+                Err(err) => TimingLoadOutcome::Invalidated {
+                    reason: format!("v1 postcard deserialisation failed: {err}"),
+                },
+            };
+        }
         match postcard::from_bytes::<TimingStore>(&decompressed) {
             Ok(store) if store.schema_version == TIMING_STORE_SCHEMA_VERSION => {
                 TimingLoadOutcome::Loaded(store)

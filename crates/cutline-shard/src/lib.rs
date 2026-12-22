@@ -244,4 +244,46 @@ mod tests {
         assert_eq!(est.source, TimingSource::DirectoryMedian);
         assert_eq!(est.duration_ms, 25_000);
     }
+
+    #[test]
+    fn loads_and_migrates_legacy_v1_timing_store_without_losing_history() {
+        use std::collections::BTreeMap;
+        #[derive(serde::Serialize)]
+        struct LegacyV1 {
+            schema_version: u32,
+            entries: BTreeMap<String, TimingEntry>,
+        }
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("legacy_v1.bin.zst");
+        let legacy = LegacyV1 {
+            schema_version: 1,
+            entries: BTreeMap::from([(
+                "tests/a.spec.ts::runs".to_owned(),
+                TimingEntry {
+                    ewma_ms: 4200,
+                    samples: 5,
+                    fail_count: 1,
+                    last_failed: false,
+                },
+            )]),
+        };
+        let payload = postcard::to_allocvec(&legacy).unwrap();
+        let compressed = zstd::stream::encode_all(payload.as_slice(), 3).unwrap();
+        let mut raw = Vec::from(*timing_store::TIMING_STORE_MAGIC);
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&compressed);
+        std::fs::write(&path, raw).unwrap();
+
+        match TimingStore::load(&path) {
+            TimingLoadOutcome::Loaded(migrated) => {
+                assert_eq!(
+                    migrated.schema_version,
+                    timing_store::TIMING_STORE_SCHEMA_VERSION
+                );
+                assert_eq!(migrated.entries["tests/a.spec.ts::runs"].ewma_ms, 4200);
+                assert_eq!(migrated.entries["tests/a.spec.ts::runs"].samples, 5);
+            }
+            other => panic!("expected v1 migration to succeed, got {other:?}"),
+        }
+    }
 }

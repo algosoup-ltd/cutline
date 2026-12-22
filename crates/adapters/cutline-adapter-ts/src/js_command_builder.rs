@@ -105,7 +105,8 @@ pub fn build_js_test_commands(
             spec_files.len() as f64 / total_spec_files as f64
         };
 
-        if options.no_coalesce_files.is_empty()
+        if !options.disable_coalescing
+            && options.no_coalesce_files.is_empty()
             && (approx_arg_bytes >= config.max_cli_arg_bytes
                 || (total_spec_files >= 5 && ratio >= config.coalesce_file_ratio))
         {
@@ -139,17 +140,18 @@ pub fn build_js_test_commands(
     }
 
     // Emit exact `-t` regex commands for each split boulder file, chunked under `max_cli_arg_bytes`.
+    // Matches both Jest/Vitest <5 (`describe test`) and Vitest v5 (`describe > test`) separators.
     for (rel_file, mut tokens) in split_by_file {
         tokens.sort();
         tokens.dedup();
-        let escaped: Vec<String> = tokens.iter().map(|t| escape_js_regex(t)).collect();
+        let escaped: Vec<String> = tokens.iter().map(|t| escape_js_test_pattern(t)).collect();
         let budget = config
             .max_cli_arg_bytes
             .saturating_sub(rel_file.len() + 64)
             .max(256);
         for chunk in chunk_strings(&escaped, budget) {
             let count = chunk.len();
-            let pattern = format!("({})$", chunk.join("|"));
+            let pattern = format!("^({})$", chunk.join("|"));
             let mut args = base_args.clone();
             args.push(rel_file.clone());
             args.push("-t".to_owned());
@@ -188,6 +190,14 @@ fn chunk_strings(items: &[String], max_bytes: usize) -> Vec<Vec<String>> {
         chunks.push(current);
     }
     chunks
+}
+
+fn escape_js_test_pattern(input: &str) -> String {
+    input
+        .split(" > ")
+        .map(escape_js_regex)
+        .collect::<Vec<_>>()
+        .join(r"\s+(?:>\s+)?")
 }
 
 fn escape_js_regex(input: &str) -> String {

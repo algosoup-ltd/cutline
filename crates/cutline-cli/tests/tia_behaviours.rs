@@ -1061,13 +1061,16 @@ fn w1b_gen2_coverage_selects_http_e2e_test_only_on_covered_line_change() {
         r#"{"files":{"src/app/routes.py":{"contexts":{"1":["tests/test_e2e.py::test_albums_http|run"],"2":["tests/test_e2e.py::test_albums_http|run"]}}}}"#,
     )
     .unwrap();
-    let mut cov_idx = CoverageIndex::default();
+    let mut cov_idx = CoverageIndex {
+        coverage_rev: Some(base.clone()),
+        spans_by_file: std::collections::BTreeMap::new(),
+    };
     let stats = merge_into_coverage_index(&mut cov_idx, &hits, &discovered);
     assert_eq!(stats.matched_hits, 2);
     snap.coverage_index = Some(cov_idx);
     SnapshotStore::save(&cache_path, &snap).unwrap();
 
-    // Commit 1: edit UNCOVERED line 5 (`handle_health`) -> 0 coverage hits.
+    // Commit 1: edit UNCOVERED line 5 (`handle_health`) -> 0 coverage hits (base == coverage_rev!).
     fs::write(
         dir.path().join("src/app/routes.py"),
         "def handle_albums():\n    return {'albums': []}\n\ndef handle_health():\n    return {'ok': 'yes'}\n",
@@ -1089,17 +1092,18 @@ fn w1b_gen2_coverage_selects_http_e2e_test_only_on_covered_line_change() {
     assert_eq!(miss_plan.coverage_hits, 0);
     assert!(miss_plan.selected_tests.is_empty());
 
-    // Commit 2: edit COVERED line 2 (`handle_albums`) -> Gen 2 coverage selects `test_albums_http`!
+    // Commit 2: insert 3 blank/comment lines ABOVE `handle_albums` AND edit `handle_albums`!
+    // Base-side hunk alignment against `base` MUST still hit line 2 despite the +3 head shift.
     fs::write(
         dir.path().join("src/app/routes.py"),
-        "def handle_albums():\n    return {'albums': [1]}\n\ndef handle_health():\n    return {'ok': 'yes'}\n",
+        "# header 1\n# header 2\n# header 3\ndef handle_albums():\n    return {'albums': [1]}\n\ndef handle_health():\n    return {'ok': 'yes'}\n",
     )
     .unwrap();
-    let c_covered = commit_all(dir.path(), "edit covered route");
+    let c_covered = commit_all(dir.path(), "insert lines and edit covered route");
 
     let hit_plan = analyse_impact(&AnalyseRequest {
         repo_root: dir.path(),
-        base_rev: &c_uncovered,
+        base_rev: &base,
         head_rev: &c_covered,
         cache_path: Some(cache_path),
         update_cache: false,
@@ -1131,12 +1135,12 @@ fn w1c_boulder_split_commands_never_coalesce_to_whole_file_in_ts_or_python() {
     };
     let all_ts: Vec<TestUnit> = (0..60)
         .map(|i| TestUnit {
-            id: TestId::new("ts", &boulder_ts, &format!("handles case ({i})")),
+            id: TestId::new("ts", &boulder_ts, &format!("Suite > handles case ({i})")),
             adapter: "ts".to_owned(),
             package: PackageId::new("web"),
             file: boulder_ts.clone(),
-            symbol_name: Some(format!("handles case ({i})")),
-            filter_token: format!("handles case ({i})"),
+            symbol_name: Some(format!("Suite > handles case ({i})")),
+            filter_token: format!("Suite > handles case ({i})"),
         })
         .collect();
     let shard1_ts = &all_ts[0..30];
@@ -1148,14 +1152,14 @@ fn w1c_boulder_split_commands_never_coalesce_to_whole_file_in_ts_or_python() {
     assert!(!specs.is_empty());
     assert!(specs.iter().all(|s| !s.coalesced_to_files));
     assert!(specs[0].args.iter().any(|a| a == "-t"));
-    // Special regex parens `(` must be escaped cleanly.
+    // Matches both Jest/Vitest <5 (`Suite handles case (0)`) and Vitest v5 (`Suite > handles case (0)`).
     let regex_arg = specs[0]
         .args
         .windows(2)
         .find(|w| w[0] == "-t")
         .map(|w| w[1].as_str())
         .unwrap();
-    assert!(regex_arg.contains(r"handles case \(0\)"));
+    assert!(regex_arg.contains(r"Suite\s+(?:>\s+)?handles case \(0\)"));
     assert!(!regex_arg.contains(r"handles case \(59\)"));
 
     // Verify Python adapter never coalesces a boulder file even when > coalesce_max_names (50).

@@ -69,9 +69,10 @@ pub fn build_pytest_commands(
         let rel_file = file_str.strip_prefix(&ws_prefix).unwrap_or(file_str);
         file_args.insert(rel_file.to_owned());
 
-        let is_locked_exact = tests
-            .first()
-            .is_some_and(|t| options.no_coalesce_files.contains(&t.file));
+        let is_locked_exact = options.disable_coalescing
+            || tests
+                .first()
+                .is_some_and(|t| options.no_coalesce_files.contains(&t.file));
         if is_locked_exact {
             has_no_coalesce = true;
         }

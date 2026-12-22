@@ -134,6 +134,7 @@ fn run_coverage_ingest(args: &CoverageIngestArgs) -> i32 {
         .coverage_index
         .take()
         .unwrap_or_else(CoverageIndex::default);
+    cov_index.coverage_rev = Some(snapshot.git_rev.clone());
     let stats = merge_into_coverage_index(&mut cov_index, &all_hits, &discovered_tests);
     snapshot.coverage_index = Some(cov_index);
 

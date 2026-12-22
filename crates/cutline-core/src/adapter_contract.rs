@@ -16,6 +16,9 @@ use thiserror::Error;
 pub struct CommandBuildOptions {
     pub run_all: bool,
     pub no_coalesce_files: BTreeSet<RepoRelPath>,
+    /// When true (e.g. multi-shard execution), adapters must never escalate subsets to
+    /// whole-package, whole-crate, or whole-suite commands that would duplicate sibling shards.
+    pub disable_coalescing: bool,
 }
 
 impl CommandBuildOptions {
@@ -23,6 +26,7 @@ impl CommandBuildOptions {
         Self {
             run_all: true,
             no_coalesce_files: BTreeSet::new(),
+            disable_coalescing: false,
         }
     }
 
@@ -30,10 +34,22 @@ impl CommandBuildOptions {
         Self::default()
     }
 
+    pub fn for_shard(
+        split_boulder_files: impl IntoIterator<Item = RepoRelPath>,
+        multi_shard: bool,
+    ) -> Self {
+        Self {
+            run_all: false,
+            no_coalesce_files: split_boulder_files.into_iter().collect(),
+            disable_coalescing: multi_shard,
+        }
+    }
+
     pub fn with_no_coalesce(files: impl IntoIterator<Item = RepoRelPath>) -> Self {
         Self {
             run_all: false,
             no_coalesce_files: files.into_iter().collect(),
+            disable_coalescing: true,
         }
     }
 }

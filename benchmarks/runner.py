@@ -68,6 +68,14 @@ def load_config(config_path: Path) -> tuple[dict[str, Any], str]:
         raise SystemExit(f"error: {config_path} missing [suite].name")
     if "repos" not in cfg or not cfg["repos"]:
         raise SystemExit(f"error: {config_path} must define at least one [[repos]] entry")
+    seen_ids: set[str] = set()
+    for rc in cfg["repos"]:
+        rid = rc.get("id")
+        if not rid or not isinstance(rid, str):
+            raise SystemExit(f"error: every [[repos]] entry in {config_path} requires a string 'id'")
+        if rid in seen_ids:
+            raise SystemExit(f"error: duplicate repo id '{rid}' in {config_path}")
+        seen_ids.add(rid)
     return cfg, canonical_sha256(cfg)
 
 
@@ -98,16 +106,22 @@ def ensure_repo_checkout(repo_cfg: dict[str, Any], needed_prs: int) -> Path:
         return resolved
 
     github_slug = repo_cfg["github"]
-    repo_id = repo_cfg["id"]
-    dest = CACHE_ROOT / "repos" / repo_id
+    slug_key = github_slug.replace("/", "__")
+    dest = CACHE_ROOT / "repos" / slug_key
     dest.parent.mkdir(parents=True, exist_ok=True)
     depth = max(needed_prs * 4 + 15, 60)
+    expected_url = f"https://github.com/{github_slug}.git"
 
     if not (dest / ".git").exists():
-        url = f"https://github.com/{github_slug}.git"
         print(f"[bench] cloning {github_slug} (depth={depth}) -> {dest}", file=sys.stderr)
-        run_cmd(["git", "clone", "--depth", str(depth), url, str(dest)])
+        run_cmd(["git", "clone", "--depth", str(depth), expected_url, str(dest)])
     else:
+        remote_res = run_cmd(["git", "remote", "get-url", "origin"], cwd=dest, check=False)
+        actual_url = remote_res.stdout.strip()
+        if actual_url and github_slug not in actual_url:
+            raise RuntimeError(
+                f"cached repo at {dest} points to '{actual_url}', expected '{expected_url}'"
+            )
         # Ensure we have enough commit history if config PR count grew.
         count_res = run_cmd(["git", "rev-list", "--count", "HEAD"], cwd=dest, check=False)
         have = int(count_res.stdout.strip()) if count_res.returncode == 0 else 0
@@ -174,18 +188,26 @@ def cmd_lock(args: argparse.Namespace) -> int:
     for repo_cfg in cfg["repos"]:
         repo_id = repo_cfg["id"]
         prs = int(repo_cfg.get("prs", defaults.get("prs_per_repo", 10)))
+        repo_dir = ensure_repo_checkout(repo_cfg, prs)
         if "commits" in repo_cfg and repo_cfg["commits"]:
-            locked_repos[repo_id] = [
-                {
-                    "base": c["base"],
-                    "head": c["head"],
-                    "label": c.get("label", f"{c['base'][:8]}..{c['head'][:8]}"),
-                }
-                for c in repo_cfg["commits"]
-            ]
+            resolved_explicit = []
+            for c in repo_cfg["commits"]:
+                base_sha = run_cmd(
+                    ["git", "rev-parse", "--verify", f"{c['base']}^{{commit}}"], cwd=repo_dir
+                ).stdout.strip()
+                head_sha = run_cmd(
+                    ["git", "rev-parse", "--verify", f"{c['head']}^{{commit}}"], cwd=repo_dir
+                ).stdout.strip()
+                resolved_explicit.append(
+                    {
+                        "base": base_sha,
+                        "head": head_sha,
+                        "label": c.get("label", f"{base_sha[:8]}..{head_sha[:8]}"),
+                    }
+                )
+            locked_repos[repo_id] = resolved_explicit
             continue
 
-        repo_dir = ensure_repo_checkout(repo_cfg, prs)
         commits = resolve_recent_commits(repo_dir, prs)
         if not commits:
             raise RuntimeError(f"failed resolving commits for {repo_id}")
@@ -411,9 +433,48 @@ def find_previous_snapshot(runs_dir: Path, exclude_path: Path | None = None) -> 
     return candidates[-1] if candidates else None
 
 
+def evaluated_corpus_hash(doc: dict[str, Any]) -> str:
+    """Computes a canonical hash over the exact evaluated (repo_id, source, mode, base_sha, head_sha) tuples."""
+    corpus: list[dict[str, Any]] = []
+    for rr in sorted(doc.get("repos", []), key=lambda r: r["repo_id"]):
+        prs = [
+            {"base": p["base_sha"], "head": p["head_sha"]}
+            for p in rr["matrix_report"]["prs"]
+        ]
+        corpus.append(
+            {
+                "repo_id": rr["repo_id"],
+                "source": rr.get("source"),
+                "mode": rr.get("mode"),
+                "prs": prs,
+            }
+        )
+    return canonical_sha256(corpus)
+
+
+def atomic_write_json(path: Path, doc: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(doc, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
 def compute_diff_report(old_doc: dict[str, Any], new_doc: dict[str, Any]) -> dict[str, Any]:
     same_config = old_doc["config"]["config_hash"] == new_doc["config"]["config_hash"]
-    same_lock = old_doc["config"].get("lockfile_hash") == new_doc["config"].get("lockfile_hash")
+    old_corpus = old_doc["config"].get("evaluated_corpus_hash") or evaluated_corpus_hash(old_doc)
+    new_corpus = new_doc["config"].get("evaluated_corpus_hash") or evaluated_corpus_hash(new_doc)
+    same_corpus = old_corpus == new_corpus
+    old_lock = old_doc["config"].get("lockfile_hash")
+    new_lock = new_doc["config"].get("lockfile_hash")
+    same_lock = same_corpus and (old_lock is not None and old_lock == new_lock)
 
     oa = old_doc["aggregate"]
     na = new_doc["aggregate"]
@@ -470,6 +531,7 @@ def compute_diff_report(old_doc: dict[str, Any], new_doc: dict[str, Any]) -> dic
         "old_cutline_sha": old_doc["cutline"]["git_short_sha"],
         "new_cutline_sha": new_doc["cutline"]["git_short_sha"],
         "config_hash_match": same_config,
+        "corpus_hash_match": same_corpus,
         "lockfile_hash_match": same_lock,
         "aggregate_deltas": agg_deltas,
         "per_repo_deltas": per_repo_deltas,
@@ -513,10 +575,10 @@ def print_diff_summary(diff: dict[str, Any]) -> None:
         f"\n=== Benchmark Trend Diff: {diff['old_run_id']} ({diff['old_cutline_sha']}) "
         f"-> {diff['new_run_id']} ({diff['new_cutline_sha']}) ==="
     )
-    if not diff["config_hash_match"] or not diff["lockfile_hash_match"]:
+    if not diff["config_hash_match"] or not diff.get("corpus_hash_match", diff["lockfile_hash_match"]):
         print(
-            "WARNING: config_hash or lockfile_hash changed between runs! "
-            f"(config_match={diff['config_hash_match']}, lock_match={diff['lockfile_hash_match']})"
+            "WARNING: config or evaluated PR corpus changed between runs! "
+            f"(config_match={diff['config_hash_match']}, corpus_match={diff.get('corpus_hash_match')}, lock_match={diff['lockfile_hash_match']})"
         )
     print("\n| Metric | Old | New | Delta |")
     print("|---|---:|---:|---:|")
@@ -567,7 +629,14 @@ def cmd_run(args: argparse.Namespace) -> int:
                 {"base": p["base_sha"], "head": p["head_sha"], "label": p["label"]}
                 for p in rr["matrix_report"]["prs"]
             ]
-        lockfile_hash = prev_doc["config"].get("lockfile_hash") or canonical_sha256(pinned_by_repo)
+        missing_from_snap = [rc["id"] for rc in cfg["repos"] if rc["id"] not in pinned_by_repo]
+        if missing_from_snap:
+            raise SystemExit(
+                f"error: --from-snapshot missing pinned commits for configured repo(s): {', '.join(missing_from_snap)}"
+            )
+        lockfile_hash = canonical_sha256(
+            {rc["id"]: pinned_by_repo[rc["id"]] for rc in cfg["repos"]}
+        )
     elif lock_path.exists():
         lock_doc = json.loads(lock_path.read_text(encoding="utf-8"))
         pinned_by_repo = lock_doc.get("repos", {})
@@ -613,8 +682,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     # Preserve config ordering deterministically in output JSON.
     ordered_results = [results_map[rc["id"]] for rc in repo_cfgs]
     cutline_meta = get_cutline_metadata(binary_path)
-    ts_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    ts_slug = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    ts_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    ts_slug = now_utc.strftime("%Y%m%dT%H%M%S") + f"{now_utc.microsecond // 1000:03d}Z"
     run_id = f"{ts_slug}_{cutline_meta['git_short_sha']}"
 
     runs_dir = DEFAULT_RUNS_DIR / suite_name
@@ -645,15 +715,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         "aggregate": compute_aggregate(ordered_results),
         "repos": ordered_results,
     }
+    doc["config"]["evaluated_corpus_hash"] = evaluated_corpus_hash(doc)
 
     if prev_path is not None:
         prev_doc = json.loads(prev_path.read_text(encoding="utf-8"))
         doc["trend_vs_previous"] = compute_diff_report(prev_doc, doc)
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    atomic_write_json(out_path, doc)
     if not args.out:
-        (runs_dir / "latest.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        atomic_write_json(runs_dir / "latest.json", doc)
 
     print_run_summary(doc, out_path)
     if "trend_vs_previous" in doc:

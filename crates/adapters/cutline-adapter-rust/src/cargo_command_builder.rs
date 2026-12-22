@@ -48,9 +48,10 @@ pub fn build_cargo_test_commands(
         .into_iter()
         .collect();
 
-    let is_locked_exact = selected_tests
-        .iter()
-        .any(|t| options.no_coalesce_files.contains(&t.file));
+    let is_locked_exact = options.disable_coalescing
+        || selected_tests
+            .iter()
+            .any(|t| options.no_coalesce_files.contains(&t.file));
 
     let ratio = if all_workspace_tests.is_empty() {
         1.0

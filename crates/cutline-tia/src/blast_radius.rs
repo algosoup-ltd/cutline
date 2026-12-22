@@ -1103,6 +1103,7 @@ mod tests {
 
         let graph = DependencyGraph::from_fragments(fragments);
         let cov = CoverageIndex {
+            coverage_rev: None,
             spans_by_file: BTreeMap::from([(
                 route.clone(),
                 vec![LineCoverageSpan {

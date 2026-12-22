@@ -48,7 +48,11 @@ pub struct MatrixCellResult {
     pub baseline_failed: bool,
     pub combo_failed: bool,
     pub recall_pct: Option<f64>,
+    /// Actual subprocess invocations executed in `exec` mode (empty in `replay` mode).
     pub commands_executed: Vec<RecordedCommand>,
+    /// Planned command invocations emitted by Cutline in `replay` mode (for auditability).
+    #[serde(default)]
+    pub planned_commands: Vec<String>,
     pub error: Option<String>,
 }
 

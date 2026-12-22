@@ -66,7 +66,7 @@ pub fn build_go_test_commands(
         } else {
             test_names.len() as f64 / total as f64
         };
-        let is_locked = locked_pkgs.contains(pkg);
+        let is_locked = options.disable_coalescing || locked_pkgs.contains(pkg);
 
         if !is_locked
             && (ratio >= config.coalesce_file_ratio || test_names.len() > config.coalesce_max_names)

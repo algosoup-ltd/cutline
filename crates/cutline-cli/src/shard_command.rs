@@ -8,7 +8,7 @@ use cutline_core::cutline_config::CutlineConfig;
 use cutline_core::exit_codes::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE};
 use cutline_core::graph_ir::TestUnit;
 use cutline_core::identifiers::RepoRelPath;
-use cutline_core::selection_plan::SelectionPlan;
+use cutline_core::selection_plan::{SelectionMode, SelectionPlan};
 use cutline_core::step_summary::{render_shard_summary, write_shard_summary_if_enabled};
 use cutline_core::timing_report::{parse_ctrf_json, parse_go_test_json, parse_junit_xml};
 use cutline_shard::{
@@ -59,11 +59,21 @@ pub fn run_shard_command(args: &ShardArgs) -> i32 {
             }
         };
 
-    let (tests_to_pack, all_workspace_tests) = match &args.from_plan {
+    let (tests_to_pack, all_workspace_tests, passthrough_fallback_cmds) = match &args.from_plan {
         Some(plan_src) => match read_selection_plan(plan_src) {
             Ok(plan) => {
-                let selected = plan.selected_tests.clone();
-                (selected.clone(), selected)
+                // Fail-closed preservation: if TIA fell back globally without enumerating tests
+                // (e.g. shallow clone), carry its full-suite commands onto Shard 1 instead of
+                // silently exiting 0 with 0 tests!
+                if plan.mode == SelectionMode::FullFallback
+                    && plan.selected_tests.is_empty()
+                    && !plan.commands.is_empty()
+                {
+                    (Vec::new(), Vec::new(), Some(plan.commands))
+                } else {
+                    let selected = plan.selected_tests.clone();
+                    (selected.clone(), selected, None)
+                }
             }
             Err(msg) => {
                 eprintln!("error: {msg}");
@@ -72,7 +82,7 @@ pub fn run_shard_command(args: &ShardArgs) -> i32 {
         },
         None => {
             let discovered = discover_all_tests(&repo_root, &adapters, &workspaces);
-            (discovered.clone(), discovered)
+            (discovered.clone(), discovered, None)
         }
     };
 
@@ -102,22 +112,31 @@ pub fn run_shard_command(args: &ShardArgs) -> i32 {
             .unwrap_or(config.shard_min_marginal_gain_pct),
     };
     let mut plan = pack_shards_with_options(&tests_to_pack, &store, sizing, pack_opts);
-    let build_opts = CommandBuildOptions::with_no_coalesce(plan.split_boulder_files.clone());
+    if let Some(fallback_cmds) = passthrough_fallback_cmds {
+        if let Some(first_shard) = plan.shards.first_mut() {
+            first_shard.commands = fallback_cmds;
+        }
+    } else {
+        let build_opts = CommandBuildOptions::for_shard(
+            plan.split_boulder_files.clone(),
+            plan.chosen_shards > 1,
+        );
 
-    // Populate per-shard runner commands via owning adapters.
-    for shard in &mut plan.shards {
-        match build_shard_commands(
-            &adapters,
-            &workspaces,
-            &shard.tests,
-            &all_workspace_tests,
-            &build_opts,
-            &config,
-        ) {
-            Ok(cmds) => shard.commands = cmds,
-            Err(msg) => {
-                eprintln!("error: {msg}");
-                return EXIT_FAILURE;
+        // Populate per-shard runner commands via owning adapters.
+        for shard in &mut plan.shards {
+            match build_shard_commands(
+                &adapters,
+                &workspaces,
+                &shard.tests,
+                &all_workspace_tests,
+                &build_opts,
+                &config,
+            ) {
+                Ok(cmds) => shard.commands = cmds,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return EXIT_FAILURE;
+                }
             }
         }
     }
