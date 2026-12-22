@@ -244,4 +244,36 @@ mod tests {
             Some(SafetyTrigger::DirectoryInvalidation { directory, .. }) if directory.as_str() == "tests/sub"
         ));
     }
+
+    /// Guarded invariant: pytest 9 `[tool.pytest]` `--ignore=` flags and `[tool.pytest.ini_options]`
+    /// `testpaths` exclude tutorial/example test files (e.g. FastAPI `docs_src/`) from test discovery.
+    #[test]
+    fn respects_pyproject_pytest_ignore_and_testpaths() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("docs_src/app")).unwrap();
+        fs::create_dir_all(dir.path().join("tests")).unwrap();
+        fs::write(
+            dir.path().join("pyproject.toml"),
+            "[project]\nname = \"demo\"\n[tool.pytest]\naddopts = [\"--strict-config\", \"--ignore=docs_src\"]\n",
+        )
+        .unwrap();
+        let adapter = PythonAdapter;
+        let matches = adapter.detect(dir.path()).unwrap();
+        let ws = &matches[0];
+        let src = b"def test_ok():\n    assert True\n";
+
+        let ignored = RepoRelPath::parse("docs_src/app/test_main.py").unwrap();
+        let ig_frag = adapter
+            .extract_fragment(dir.path(), ws, &ignored, src)
+            .unwrap();
+        assert!(!ig_frag.is_test_file);
+        assert!(ig_frag.tests.is_empty());
+
+        let kept = RepoRelPath::parse("tests/test_ok.py").unwrap();
+        let kept_frag = adapter
+            .extract_fragment(dir.path(), ws, &kept, src)
+            .unwrap();
+        assert!(kept_frag.is_test_file);
+        assert_eq!(kept_frag.tests.len(), 1);
+    }
 }

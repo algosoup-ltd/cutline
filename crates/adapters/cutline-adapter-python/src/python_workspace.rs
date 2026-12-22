@@ -107,6 +107,10 @@ pub fn detect_python_workspaces(repo_root: &Path) -> Result<Vec<AdapterMatch>, A
         if let Some(testpaths) = extract_pytest_testpaths(&abs_dir) {
             metadata.insert("testpaths".to_owned(), testpaths.join(";"));
         }
+        let ignore_paths = extract_pytest_ignore_paths(&abs_dir);
+        if !ignore_paths.is_empty() {
+            metadata.insert("ignore_paths".to_owned(), ignore_paths.join(";"));
+        }
 
         let runner = detect_python_runner(&abs_dir);
         metadata.insert("runner_bin".to_owned(), runner.clone());
@@ -172,25 +176,95 @@ fn infer_python_package_id(dir: &Path, dir_str: &str) -> PackageId {
     }
 }
 
+fn extract_pytest_table(dir: &Path) -> Option<toml::Table> {
+    let raw = fs::read_to_string(dir.join("pyproject.toml")).ok()?;
+    let val = raw.parse::<toml::Value>().ok()?;
+    let pytest = val.get("tool")?.get("pytest")?;
+    // Support both `[tool.pytest.ini_options]` (pytest <=8) and `[tool.pytest]` (pytest 9+).
+    if let Some(ini) = pytest.get("ini_options").and_then(|o| o.as_table()) {
+        return Some(ini.clone());
+    }
+    pytest.as_table().cloned()
+}
+
 fn extract_pytest_testpaths(dir: &Path) -> Option<Vec<String>> {
-    if let Ok(raw) = fs::read_to_string(dir.join("pyproject.toml"))
-        && let Ok(val) = raw.parse::<toml::Value>()
-        && let Some(arr) = val
-            .get("tool")
-            .and_then(|t| t.get("pytest"))
-            .and_then(|p| p.get("ini_options"))
-            .and_then(|o| o.get("testpaths"))
-            .and_then(|tp| tp.as_array())
+    if let Some(tbl) = extract_pytest_table(dir)
+        && let Some(tp_val) = tbl.get("testpaths")
     {
-        let paths: Vec<String> = arr
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .collect();
+        let paths: Vec<String> = match tp_val {
+            toml::Value::Array(arr) => arr
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().trim_matches('/').to_owned()))
+                .filter(|s| !s.is_empty())
+                .collect(),
+            toml::Value::String(s) => s
+                .split_whitespace()
+                .map(|p| p.trim().trim_matches('/').to_owned())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            _ => Vec::new(),
+        };
         if !paths.is_empty() {
             return Some(paths);
         }
     }
     None
+}
+
+/// Extracts `--ignore=<path>` flags from `addopts` and `norecursedirs` from `[tool.pytest]` /
+/// `[tool.pytest.ini_options]` so Cutline never passes ignored tutorial/doc tests to `pytest`.
+fn extract_pytest_ignore_paths(dir: &Path) -> Vec<String> {
+    let mut ignored = BTreeSet::new();
+    let Some(tbl) = extract_pytest_table(dir) else {
+        return Vec::new();
+    };
+
+    if let Some(addopts) = tbl.get("addopts") {
+        let tokens: Vec<String> = match addopts {
+            toml::Value::Array(arr) => arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .flat_map(|s| s.split_whitespace().map(str::to_owned))
+                .collect(),
+            toml::Value::String(s) => s.split_whitespace().map(str::to_owned).collect(),
+            _ => Vec::new(),
+        };
+        let mut iter = tokens.iter();
+        while let Some(tok) = iter.next() {
+            if let Some(p) = tok.strip_prefix("--ignore=") {
+                let norm = p.trim().trim_matches('/').to_owned();
+                if !norm.is_empty() {
+                    ignored.insert(norm);
+                }
+            } else if tok == "--ignore"
+                && let Some(next_p) = iter.next()
+            {
+                let norm = next_p.trim().trim_matches('/').to_owned();
+                if !norm.is_empty() {
+                    ignored.insert(norm);
+                }
+            }
+        }
+    }
+
+    if let Some(nr) = tbl.get("norecursedirs") {
+        let items: Vec<String> = match nr {
+            toml::Value::Array(arr) => arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect(),
+            toml::Value::String(s) => s.split_whitespace().map(str::to_owned).collect(),
+            _ => Vec::new(),
+        };
+        for item in items {
+            let norm = item.trim().trim_matches('/').to_owned();
+            if !norm.is_empty() && !norm.contains('*') {
+                ignored.insert(norm);
+            }
+        }
+    }
+
+    ignored.into_iter().collect()
 }
 
 fn detect_python_runner(dir: &Path) -> String {

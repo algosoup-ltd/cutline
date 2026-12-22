@@ -18,7 +18,7 @@ pub fn extract_python_fragment(
 ) -> Result<FileFragment, AdapterError> {
     let file_hash = ContentHash::hash_bytes(source);
     let safety_triggers = evaluate_python_safety_triggers(workspace, path, source);
-    let is_test_file = is_python_test_path(path);
+    let is_test_file = is_python_test_path_for_workspace(workspace, path);
 
     if path.extension() != Some("py") {
         return Ok(FileFragment {
@@ -591,6 +591,44 @@ pub fn is_python_test_path(path: &RepoRelPath) -> bool {
         return false;
     }
     name.starts_with("test_") || name.ends_with("_test.py")
+}
+
+/// Checks whether `path` is a discoverable pytest file inside `workspace`, honouring
+/// `pyproject.toml` `testpaths`, `--ignore=<path>`, and `norecursedirs` metadata.
+pub fn is_python_test_path_for_workspace(workspace: &AdapterMatch, path: &RepoRelPath) -> bool {
+    if !is_python_test_path(path) {
+        return false;
+    }
+    let rel = if workspace.workspace_root.is_root_marker() {
+        path.as_str()
+    } else {
+        let prefix = format!("{}/", workspace.workspace_root.as_str());
+        path.as_str().strip_prefix(&prefix).unwrap_or(path.as_str())
+    };
+
+    if let Some(raw_ignored) = workspace.metadata.get("ignore_paths") {
+        for ig in raw_ignored.split(';').filter(|s| !s.is_empty()) {
+            let norm = ig.trim_matches('/');
+            if rel == norm
+                || rel.starts_with(&format!("{norm}/"))
+                || rel.split('/').any(|seg| seg == norm)
+            {
+                return false;
+            }
+        }
+    }
+
+    if let Some(raw_tp) = workspace.metadata.get("testpaths") {
+        let tps: Vec<&str> = raw_tp.split(';').filter(|s| !s.is_empty()).collect();
+        if !tps.is_empty() {
+            return tps.iter().any(|tp| {
+                let norm = tp.trim_matches('/');
+                rel == norm || rel.starts_with(&format!("{norm}/"))
+            });
+        }
+    }
+
+    true
 }
 
 fn node_text<'a>(node: Node<'a>, source: &'a [u8]) -> &'a str {

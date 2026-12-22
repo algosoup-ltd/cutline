@@ -69,15 +69,16 @@ pub fn build_pytest_commands(
         let rel_file = file_str.strip_prefix(&ws_prefix).unwrap_or(file_str);
         file_args.insert(rel_file.to_owned());
 
-        let is_locked_exact = options.disable_coalescing
-            || tests
-                .first()
-                .is_some_and(|t| options.no_coalesce_files.contains(&t.file));
+        let is_boulder_split = tests
+            .first()
+            .is_some_and(|t| options.no_coalesce_files.contains(&t.file));
+        let total = total_per_file.get(file_str).copied().unwrap_or(tests.len());
+        let owns_entire_file = !is_boulder_split && total > 0 && tests.len() >= total;
+        let is_locked_exact = is_boulder_split || (options.disable_coalescing && !owns_entire_file);
         if is_locked_exact {
             has_no_coalesce = true;
         }
 
-        let total = total_per_file.get(file_str).copied().unwrap_or(tests.len());
         let ratio = if total == 0 {
             1.0
         } else {
@@ -86,7 +87,8 @@ pub fn build_pytest_commands(
         let has_file_fallback = tests.iter().any(|t| t.symbol_name.is_none());
 
         if !is_locked_exact
-            && (has_file_fallback
+            && (owns_entire_file
+                || has_file_fallback
                 || ratio >= config.coalesce_file_ratio
                 || tests.len() > config.coalesce_max_names)
         {
