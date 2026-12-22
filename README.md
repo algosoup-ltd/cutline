@@ -2,6 +2,8 @@
 
 <br />
 
+<img src="assets/logo.svg" alt="Cutline" width="64" height="64" />
+
 <h1>Cutline</h1>
 
 <p>
@@ -83,7 +85,7 @@ jobs:
         with:
           fetch-depth: 0
       - id: cutline
-        uses: algosoup-ltd/cutline@v0.1.0
+        uses: algosoup-ltd/cutline@v0.1.1
         with:
           mode: tia+shard     # 'tia', 'shard', or 'tia+shard'
           shards: auto        # Amdahl knee solver (45s default runner boot)
@@ -98,7 +100,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: algosoup-ltd/cutline@v0.1.0
+      - uses: algosoup-ltd/cutline@v0.1.1
         with:
           mode: tia+shard
           shard_index: ${{ matrix.shard }}

@@ -155,6 +155,15 @@ def extract_repo_row(by_id: dict[str, Any], spec: dict[str, Any]) -> dict[str, A
     }
 
 
+def brand_mark_html() -> str:
+    logo_path = Path(__file__).resolve().parent.parent / "assets" / "logo.svg"
+    if logo_path.exists():
+        svg = logo_path.read_text(encoding="utf-8")
+        svg = svg.replace('width="64" height="64"', 'width="18" height="18"')
+        return f'<span class="brand-logo">{svg}</span>'
+    return '<span class="brand-mark"></span>'
+
+
 def base_css(theme: dict[str, str], width: int, height: int) -> str:
     return f"""
   :root {{
@@ -264,6 +273,11 @@ def base_css(theme: dict[str, str], width: int, height: int) -> str:
     border-radius: 2px;
     background: #ffffff;
     display: inline-block;
+  }}
+  .brand-logo {{
+    display: inline-flex;
+    align-items: center;
+    line-height: 0;
   }}
   .foot-note {{
     text-align: right;
@@ -509,7 +523,7 @@ def render_readme_hero(cfg: dict[str, Any], totals: dict[str, Any], by_id: dict[
     </div>
   </div>
   <div class="footer">
-    <div class="brand"><span class="brand-mark"></span>{html.escape(meta['brand'])}</div>
+    <div class="brand">{brand_mark_html()}{html.escape(meta['brand'])}</div>
     <div class="foot-note">{html.escape(totals['date_label'])} · {html.escape(totals['version'])} · locked {totals['repos_count']}x20 corpus ({totals['errors']} errors) · 100% co-edited recall on shown repos · Amdahl wait from live GHA p75</div>
   </div>
 </body>
@@ -735,7 +749,7 @@ def render_social_cover(cfg: dict[str, Any], totals: dict[str, Any], by_id: dict
     </div>
   </div>
   <div class="footer">
-    <div class="brand"><span class="brand-mark"></span>{html.escape(meta['repo_label'])}</div>
+    <div class="brand">{brand_mark_html()}{html.escape(meta['repo_label'])}</div>
     <div class="foot-note">{html.escape(totals['date_label'])} · {html.escape(meta['license'])} · {totals['coedited_recall_pct']:.1f}% co-edited recall · Amdahl model from live GHA p75</div>
   </div>
 </body>
@@ -947,7 +961,7 @@ def render_audit_bottleneck(cfg: dict[str, Any], totals: dict[str, Any]) -> tupl
     </div>
   </div>
   <div class="footer">
-    <div class="brand"><span class="brand-mark"></span>{html.escape(meta['brand'])}</div>
+    <div class="brand">{brand_mark_html()}{html.escape(meta['brand'])}</div>
     <div class="foot-note">{html.escape(spec['footer'])}</div>
   </div>
 </body>
@@ -1190,7 +1204,7 @@ def render_strategy_matrix(cfg: dict[str, Any], totals: dict[str, Any]) -> tuple
     </div>
   </div>
   <div class="footer">
-    <div class="brand"><span class="brand-mark"></span>{html.escape(meta['brand'])}</div>
+    <div class="brand">{brand_mark_html()}{html.escape(meta['brand'])}</div>
     <div class="foot-note">{html.escape(totals['date_label'])} · {html.escape(totals['version'])} · {totals['repos_count']}x20 locked corpus · 45s runner boot floor · --shards auto</div>
   </div>
 </body>
@@ -1433,7 +1447,7 @@ def render_languages_chart(cfg: dict[str, Any], totals: dict[str, Any], by_id: d
     </div>
   </div>
   <div class="footer">
-    <div class="brand"><span class="brand-mark"></span>{html.escape(meta['brand'])}</div>
+    <div class="brand">{brand_mark_html()}{html.escape(meta['brand'])}</div>
     <div class="foot-note">{html.escape(totals['date_label'])} · {html.escape(totals['version'])} · 1 core engine + thin Tree-sitter language adapters · {totals['warm_ms']}ms median warm analysis</div>
   </div>
 </body>
@@ -1546,7 +1560,7 @@ def render_architecture_flow(cfg: dict[str, Any], totals: dict[str, Any]) -> tup
     </div>
   </div>
   <div class="footer">
-    <div class="brand"><span class="brand-mark"></span>{html.escape(meta['brand'])}</div>
+    <div class="brand">{brand_mark_html()}{html.escape(meta['brand'])}</div>
     <div class="foot-note">Single static Rust binary · state stored in GitHub actions/cache · {html.escape(meta['license'])}</div>
   </div>
 </body>
