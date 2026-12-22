@@ -153,8 +153,11 @@ pub fn analyse_impact(req: &AnalyseRequest<'_>) -> Result<SelectionPlan, TiaErro
             continue;
         }
         if guard.is_lockfile(&entry.path) {
-            if let Some(enclosing_ws) = find_enclosing_subdir_workspace(&workspaces, &entry.path) {
-                pre_fallback_packages.insert(enclosing_ws.package_id.clone());
+            let scoped = find_workspaces_for_nested_lockfile(&workspaces, &entry.path);
+            if !scoped.is_empty() {
+                for pkg_id in scoped {
+                    pre_fallback_packages.insert(pkg_id);
+                }
                 pre_package_reasons.push(FallbackReason::LockfileChanged {
                     path: entry.path.clone(),
                 });
@@ -599,17 +602,51 @@ fn is_workspace_manifest(path: &RepoRelPath) -> bool {
     matches!(
         name,
         "Cargo.toml"
-            | "package.json"
             | "tsconfig.json"
             | "pyproject.toml"
             | "setup.py"
             | "setup.cfg"
-            | "go.mod"
             | "pytest.ini"
             | "cutline.toml"
     ) || name.starts_with("tsconfig.")
         || name.starts_with("vitest.config.")
         || name.starts_with("jest.config.")
+}
+
+/// Finds all non-generic subdirectory workspaces owned by a nested lockfile's directory
+/// (e.g. `native/Cargo.lock` matches every crate under `native/`).
+fn find_workspaces_for_nested_lockfile(
+    workspaces: &[AdapterMatch],
+    lockfile_path: &RepoRelPath,
+) -> Vec<PackageId> {
+    let Some(lock_dir) = lockfile_path.parent_dir() else {
+        return Vec::new();
+    };
+    if lock_dir.is_root_marker() {
+        return Vec::new();
+    }
+    let dir_str = lock_dir.as_str();
+    let dir_prefix = format!("{dir_str}/");
+    let mut matched = Vec::new();
+    for ws in workspaces {
+        if ws.adapter_id == "generic" || ws.workspace_root.is_root_marker() {
+            continue;
+        }
+        let ws_root = ws.workspace_root.as_str();
+        let cargo_root = ws
+            .metadata
+            .get("cargo_workspace_root")
+            .map(String::as_str)
+            .unwrap_or("");
+        if ws_root == dir_str
+            || ws_root.starts_with(&dir_prefix)
+            || cargo_root == dir_str
+            || dir_str.starts_with(&format!("{ws_root}/"))
+        {
+            matched.push(ws.package_id.clone());
+        }
+    }
+    matched
 }
 
 /// Finds the narrowest non-generic, non-root adapted workspace enclosing `path`.

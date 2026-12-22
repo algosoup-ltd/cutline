@@ -52,6 +52,8 @@ pub fn evaluate_python_safety_triggers(
     if path.extension() == Some("py")
         && let Ok(text) = std::str::from_utf8(source)
     {
+        let is_leaf_test =
+            (name.starts_with("test_") || name.ends_with("_test.py")) && name != "conftest.py";
         for pattern in [
             "importlib.import_module",
             "__import__(",
@@ -60,10 +62,17 @@ pub fn evaluate_python_safety_triggers(
             "sys.path.append",
         ] {
             if text.contains(pattern) {
-                triggers.push(SafetyTrigger::PackageInvalidation {
-                    package: workspace.package_id.clone(),
-                    reason: format!("dynamic Python loading construct '{pattern}' in {path}"),
-                });
+                if is_leaf_test && pattern != "pytest_plugins" {
+                    triggers.push(SafetyTrigger::FileInvalidation {
+                        path: path.clone(),
+                        reason: format!("dynamic Python import '{pattern}' in leaf test {path}"),
+                    });
+                } else {
+                    triggers.push(SafetyTrigger::PackageInvalidation {
+                        package: workspace.package_id.clone(),
+                        reason: format!("dynamic Python loading construct '{pattern}' in {path}"),
+                    });
+                }
                 break;
             }
         }

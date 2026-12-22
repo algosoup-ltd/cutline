@@ -43,5 +43,12 @@ pub fn evaluate_rust_safety_triggers(
         });
     }
 
+    if let Some(boundary) = workspace.metadata.get("ffi_boundary") {
+        triggers.push(SafetyTrigger::CrossLanguageBoundary {
+            boundary: boundary.clone(),
+            target_packages: Vec::new(),
+        });
+    }
+
     triggers
 }

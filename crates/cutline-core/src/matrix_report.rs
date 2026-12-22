@@ -77,7 +77,11 @@ pub struct MatrixRowSummary {
     pub package_fallback_rate_pct: f64,
     pub median_analysis_ms: u64,
     pub median_wall_clock_ms: u64,
+    #[serde(default)]
+    pub mean_wall_clock_ms: u64,
     pub median_compute_ms: u64,
+    #[serde(default)]
+    pub mean_compute_ms: u64,
     pub wall_clock_speedup_vs_baseline: f64,
     pub compute_saved_pct: f64,
     pub avg_skew_ratio: f64,

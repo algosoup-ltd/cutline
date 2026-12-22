@@ -1,0 +1,44 @@
+[suite]
+name = "smoke-v1"
+description = "Wave 4 verification suite: 3 polyglot OSS repos (replay) + local Cutline workspace (live exec)"
+lockfile = "benchmarks/locks/smoke-v1.lock.json"
+
+[defaults]
+prs_per_repo = 8
+mode = "replay"
+modules = ["tia", "shard"]
+shards = "auto"
+target_seconds = 180
+boot_seconds = 45
+boulder_ratio = 1.25
+max_parallel_repos = 2
+max_runs = 200
+
+[[repos]]
+id = "argo-cd"
+github = "argoproj/argo-cd"
+prs = 8
+mode = "replay"
+baseline_wall_seconds = 900.0
+
+[[repos]]
+id = "immich"
+github = "immich-app/immich"
+prs = 8
+mode = "replay"
+baseline_wall_seconds = 600.0
+
+[[repos]]
+id = "pydantic"
+github = "pydantic/pydantic"
+prs = 6
+mode = "replay"
+baseline_wall_seconds = 300.0
+
+[[repos]]
+id = "cutline-self"
+local_path = "."
+prs = 3
+mode = "exec"
+shards = "2"
+boot_seconds = 0

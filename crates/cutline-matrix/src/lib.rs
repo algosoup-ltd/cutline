@@ -197,14 +197,15 @@ pub fn run_matrix(req: &MatrixRequest<'_>) -> Result<MatrixReport, MatrixError> 
         .map(|r| r.combo.clone())
         .collect();
 
-    // Pick the fastest non-disqualified combination (breaking ties by compute savings).
+    // Pick the fastest non-disqualified combination by mean wall-clock (total developer wait
+    // across all PRs, including fallbacks), breaking ties by mean compute-minutes billed.
     let safe_winner = summary_rows
         .iter()
         .filter(|r| !r.disqualified)
         .min_by(|a, b| {
-            a.median_wall_clock_ms
-                .cmp(&b.median_wall_clock_ms)
-                .then_with(|| a.median_compute_ms.cmp(&b.median_compute_ms))
+            a.mean_wall_clock_ms
+                .cmp(&b.mean_wall_clock_ms)
+                .then_with(|| a.mean_compute_ms.cmp(&b.mean_compute_ms))
         })
         .map(|r| r.combo.clone());
 
@@ -251,17 +252,12 @@ fn evaluate_pr_replay(
         .and_then(|p| fs::metadata(p).ok())
         .map(|m| m.len());
 
-    // Recover full discovered test list from the updated snapshot (or fall back to selected tests).
+    // Recover deduplicated discovered test list from the updated snapshot (matching `DependencyGraph::all_tests`).
     let all_tests: Vec<TestUnit> = req
         .cache_path
         .as_ref()
         .and_then(|p| match SnapshotStore::load(p) {
-            CacheLoadOutcome::Loaded(snap) => Some(
-                snap.fragments
-                    .values()
-                    .flat_map(|f| f.tests.iter().cloned())
-                    .collect::<Vec<_>>(),
-            ),
+            CacheLoadOutcome::Loaded(snap) => Some(dedup_snapshot_tests(&snap)),
             _ => None,
         })
         .filter(|v| !v.is_empty())
@@ -470,12 +466,7 @@ fn evaluate_pr_exec(
         .cache_path
         .as_ref()
         .and_then(|p| match SnapshotStore::load(p) {
-            CacheLoadOutcome::Loaded(snap) => Some(
-                snap.fragments
-                    .values()
-                    .flat_map(|f| f.tests.iter().cloned())
-                    .collect::<Vec<_>>(),
-            ),
+            CacheLoadOutcome::Loaded(snap) => Some(dedup_snapshot_tests(&snap)),
             _ => None,
         })
         .filter(|v| !v.is_empty())
@@ -492,7 +483,7 @@ fn evaluate_pr_exec(
         req.config,
     )?;
     let (base_cmds, base_failed, base_wall_ms, base_err) =
-        run_specs_recorded(wt_root, &baseline_specs);
+        run_specs_recorded(req.repo_root, wt_root, &baseline_specs);
 
     let mut cells: BTreeMap<String, MatrixCellResult> = BTreeMap::new();
     for combo in combos {
@@ -564,7 +555,7 @@ fn evaluate_pr_exec(
                     &build_opts,
                     req.config,
                 )?;
-                let (cmds, failed, dur, err) = run_specs_recorded(wt_root, &specs);
+                let (cmds, failed, dur, err) = run_specs_recorded(req.repo_root, wt_root, &specs);
                 all_recorded.extend(cmds);
                 shard_durations.push(dur);
                 if failed {
@@ -625,7 +616,8 @@ fn evaluate_pr_exec(
             );
         } else {
             // `tia` alone
-            let (cmds, failed, dur, err) = run_specs_recorded(wt_root, &tia_plan.commands);
+            let (cmds, failed, dur, err) =
+                run_specs_recorded(req.repo_root, wt_root, &tia_plan.commands);
             let recall_pct = if base_failed {
                 Some(if failed { 100.0 } else { 0.0 })
             } else {
@@ -683,7 +675,8 @@ fn aggregate_summaries(
         .filter_map(|p| p.cells.get("baseline").map(|c| c.compute_ms))
         .collect();
     let base_med_wall = median_u64(&baseline_walls);
-    let base_med_compute = median_u64(&baseline_computes);
+    let base_mean_wall = mean_u64(&baseline_walls);
+    let base_mean_compute = mean_u64(&baseline_computes);
 
     let mut rows = Vec::with_capacity(combos.len());
     for combo in combos {
@@ -725,18 +718,25 @@ fn aggregate_summaries(
         let compute_vals: Vec<u64> = cells.iter().map(|c| c.compute_ms).collect();
         let med_analysis = median_u64(&analysis_vals);
         let med_wall = median_u64(&wall_vals);
+        let avg_wall = mean_u64(&wall_vals);
         let med_compute = median_u64(&compute_vals);
+        let avg_compute = mean_u64(&compute_vals);
 
-        let wall_speedup = if med_wall == 0 || base_med_wall == 0 {
-            1.0
+        let wall_speedup = if avg_wall == 0 || base_mean_wall == 0 {
+            if med_wall == 0 || base_med_wall == 0 {
+                1.0
+            } else {
+                round2(base_med_wall as f64 / med_wall as f64)
+            }
         } else {
-            round2(base_med_wall as f64 / med_wall as f64)
+            round2(base_mean_wall as f64 / avg_wall as f64)
         };
-        let compute_saved = if base_med_compute == 0 {
+        let compute_saved = if base_mean_compute == 0 {
             0.0
         } else {
             round1(
-                ((base_med_compute as f64 - med_compute as f64) / base_med_compute as f64) * 100.0,
+                ((base_mean_compute as f64 - avg_compute as f64) / base_mean_compute as f64)
+                    * 100.0,
             )
         };
         let avg_skew = round2(cells.iter().map(|c| c.predicted_skew_ratio).sum::<f64>() / n as f64);
@@ -795,7 +795,9 @@ fn aggregate_summaries(
             package_fallback_rate_pct: round1((pkg_fb_count as f64 / n as f64) * 100.0),
             median_analysis_ms: med_analysis,
             median_wall_clock_ms: med_wall,
+            mean_wall_clock_ms: avg_wall,
             median_compute_ms: med_compute,
+            mean_compute_ms: avg_compute,
             wall_clock_speedup_vs_baseline: wall_speedup,
             compute_saved_pct: compute_saved,
             avg_skew_ratio: avg_skew,
@@ -921,29 +923,52 @@ fn build_workspace_specs(
     Ok(specs)
 }
 
+fn dedup_snapshot_tests(snap: &cutline_core::snapshot_store::GraphSnapshot) -> Vec<TestUnit> {
+    let mut by_id: BTreeMap<cutline_core::identifiers::TestId, TestUnit> = BTreeMap::new();
+    for frag in snap.fragments.values() {
+        for t in &frag.tests {
+            by_id.entry(t.id.clone()).or_insert_with(|| t.clone());
+        }
+    }
+    by_id.into_values().collect()
+}
+
 fn run_specs_recorded(
-    repo_root: &Path,
+    origin_repo_root: &Path,
+    worktree_root: &Path,
     specs: &[ExecSpec],
 ) -> (Vec<RecordedCommand>, bool, u64, Option<String>) {
     let mut recorded = Vec::with_capacity(specs.len());
     let mut total_ms = 0u64;
     let mut any_failed = false;
+    let shared_cargo_target = if std::env::var_os("CARGO_TARGET_DIR").is_none()
+        && origin_repo_root.join("target").is_dir()
+    {
+        Some(origin_repo_root.join("target"))
+    } else {
+        None
+    };
 
     for spec in specs {
         let cwd = if spec.working_dir.is_root_marker() {
-            repo_root.to_path_buf()
+            worktree_root.to_path_buf()
         } else {
-            repo_root.join(spec.working_dir.to_path_buf())
+            worktree_root.join(spec.working_dir.to_path_buf())
         };
         let started = Instant::now();
-        let status = Command::new(&spec.program)
-            .current_dir(&cwd)
+        let mut cmd = Command::new(&spec.program);
+        cmd.current_dir(&cwd)
             .args(&spec.args)
             .envs(&spec.env)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        if spec.program == "cargo"
+            && let Some(ref target_dir) = shared_cargo_target
+        {
+            cmd.env("CARGO_TARGET_DIR", target_dir);
+        }
+        let status = cmd.status();
         let dur_ms = started.elapsed().as_millis() as u64;
         total_ms = total_ms.saturating_add(dur_ms);
 
@@ -999,6 +1024,14 @@ fn median_u64(vals: &[u64]) -> u64 {
     let mut sorted = vals.to_vec();
     sorted.sort_unstable();
     sorted[sorted.len() / 2]
+}
+
+fn mean_u64(vals: &[u64]) -> u64 {
+    if vals.is_empty() {
+        return 0;
+    }
+    let sum: u128 = vals.iter().map(|&v| u128::from(v)).sum();
+    (sum / vals.len() as u128) as u64
 }
 
 fn round1(v: f64) -> f64 {

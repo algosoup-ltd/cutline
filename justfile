@@ -32,3 +32,12 @@ verify: fmt lint test arch-check
 
 build:
     cargo build --release -p cutline-cli
+
+benchmark config="benchmarks/configs/smoke.toml": build
+    python3 benchmarks/runner.py run --config "{{config}}"
+
+benchmark-lock config="benchmarks/configs/smoke.toml":
+    python3 benchmarks/runner.py lock --config "{{config}}"
+
+benchmark-diff old new:
+    python3 benchmarks/runner.py diff "{{old}}" "{{new}}"
